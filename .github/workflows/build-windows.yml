@@ -1,0 +1,39 @@
+name: Build Windows portable
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+      - name: Install
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          ./.venv/Scripts/python.exe -m pip install -r requirements.txt
+      - name: Test
+        shell: pwsh
+        run: ./.venv/Scripts/python.exe -m unittest discover -s tests -v
+      - name: Fonts
+        shell: pwsh
+        run: ./.venv/Scripts/python.exe download_fonts.py
+      - name: Build
+        shell: pwsh
+        run: ./build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloatingLyrics-Windows-x64
+          path: dist/浮光歌词/
+          if-no-files-found: error
