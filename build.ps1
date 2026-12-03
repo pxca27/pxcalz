@@ -20,13 +20,29 @@ New-Item -ItemType Directory -Force -Path $fontStage | Out-Null
 foreach ($fontName in @('NotoSansSC','NotoSerifSC','LXGWWenKai','ZCOOLKuaiLe')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "assets\fonts\$fontName") -Destination $fontStage -Recurse -Force
 }
+# Some Python distributions load an additional public certificate policy file
+# from ssl.py's directory. Preserve it when freezing that interpreter.
+$sslPolicy = & $python -c "import ssl; from pathlib import Path; print(Path(ssl.__file__).with_name('codex-rejected-cas.pem'))"
+$sslDataArgs = @()
+if (Test-Path -LiteralPath $sslPolicy) {
+    $sslDataArgs = @('--add-data', "$sslPolicy;.")
+}
 & $python -m PyInstaller --noconfirm --clean --windowed --onedir --name '浮光歌词' --icon 'assets\app.ico' `
     --collect-all winrt --collect-all comtypes --collect-all pycaw --collect-all opencc --collect-all pywinauto `
     --add-data 'build\font-assets;assets\fonts' `
     --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets `
-    --exclude-module PySide6.QtPdf --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick run.py
+    --exclude-module PySide6.QtPdf --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick @sslDataArgs run.py
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 Copy-Item -LiteralPath '使用说明.md' -Destination 'dist\浮光歌词\使用说明.md' -Force
 Copy-Item -LiteralPath 'LICENSE' -Destination 'dist\浮光歌词\LICENSE.txt' -Force
+Copy-Item -LiteralPath 'THIRD_PARTY.md' -Destination 'dist\浮光歌词\THIRD_PARTY.md' -Force
+Copy-Item -LiteralPath '测试记录.md' -Destination 'dist\浮光歌词\测试记录.md' -Force
+Copy-Item -LiteralPath 'docs' -Destination 'dist\浮光歌词' -Recurse -Force
+Copy-Item -LiteralPath 'README.md' -Destination 'dist\浮光歌词\README.md' -Force
+Copy-Item -LiteralPath 'CHANGELOG.md' -Destination 'dist\浮光歌词\CHANGELOG.md' -Force
+New-Item -ItemType Directory -Force -Path 'dist\浮光歌词\预览' | Out-Null
+foreach ($previewName in @('01-仅显示歌词.png','02-悬停控制栏.png','03-外观与快捷键.png','08-音量调节.png')) {
+    Copy-Item -LiteralPath (Join-Path '预览' $previewName) -Destination 'dist\浮光歌词\预览' -Force
+}
 New-Item -ItemType File -Force -Path 'dist\浮光歌词\portable.flag' | Out-Null
 Write-Host 'Build complete: dist\浮光歌词\浮光歌词.exe'

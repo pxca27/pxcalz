@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import gc
 import faulthandler
 import json
 from dataclasses import asdict, replace
@@ -18,6 +19,8 @@ from .core import DATA_DIR, LyricLine, Lyrics, Settings, identity, parse_lrc
 from .dialog import SettingsDialog
 from .lyrics import LyricProvider, Worker
 from .kugou import local_lyrics
+from .qqlyrics import local_qq_lyrics
+from .players import player_kind
 from .media import MediaMonitor
 from .native import GlobalHotkey, click_through, reveal_settings
 from .overlay import Overlay, icon
@@ -37,6 +40,12 @@ class Controller:
         self.provider = LyricProvider()
         self.pool = QThreadPool(application)
         self.pool.setMaxThreadCount(3)
+        # Qt's Windows accessibility wrappers must be finalized on the UI
+        # thread. Network/import allocations in lyric workers can otherwise
+        # trigger Python's automatic collector on a different thread.
+        self.gc_timer = QTimer(application)
+        self.gc_timer.timeout.connect(gc.collect)
+        self.gc_timer.start(2000)
         self.overlay = Overlay(self.settings)
         self.overlay.setWindowIcon(icon("app", size=64))
         self.overlay.action.connect(self.action)
@@ -76,12 +85,15 @@ class Controller:
         self._request = 0
         self._local_retry_at = 0
         self._local_retry_active = False
+        self._lookup_pending = False
+        self._online_retry_at = 0
         self._manual = False
         self._missing_at = 0
         self._visible = True
         self._quitting = False
         self._rtss_retry_at = 0
         self.monitor = MediaMonitor()
+        self.monitor.command("sync", self.settings.auto_sync)
         self.monitor.snapshot.connect(self.on_snapshot)
         self.monitor.notice.connect(self.show_notice)
         self.tray = QSystemTrayIcon(icon("app", size=64), application)
@@ -185,6 +197,7 @@ class Controller:
             self.dialog.message.setText("无法保存：" + str(exc))
             return
         self.settings = settings
+        self.monitor.command("sync", settings.auto_sync)
         self.overlay.settings = settings
         self.overlay.resize(settings.width, settings.height)
         self.overlay.move(settings.x, settings.y)
@@ -199,12 +212,16 @@ class Controller:
             self.dialog.rtss_status.setText("未启用")
 
     def preview_settings(self, settings):
+        if self.overlay.settings.auto_sync != settings.auto_sync:
+            self.monitor.command("sync", settings.auto_sync)
         self.overlay.settings = settings
         self.overlay.move(settings.x, settings.y)
         self.overlay.resize(settings.width, settings.height)
         self.overlay.update()
 
     def cancel_preview(self):
+        if self.overlay.settings.auto_sync != self.settings.auto_sync:
+            self.monitor.command("sync", self.settings.auto_sync)
         self.overlay.settings = self.settings
         self.overlay.move(self.settings.x, self.settings.y)
         self.overlay.resize(self.settings.width, self.settings.height)
@@ -302,10 +319,15 @@ class Controller:
                 self._key = key
                 self.overlay.set_lyrics(Lyrics())
                 self.lookup(key)
-            elif (not self.overlay.lyrics.lines and not self.overlay.lyrics.instrumental
-                  and "kugou" in snapshot.get("source", "").lower()
+            elif ((self.overlay.lyrics.source != "酷狗本地 KRC" or player_kind(snapshot.get("source", "")) == "qqmusic")
+                  and self.overlay.lyrics.source != "本地导入"
+                  and player_kind(snapshot.get("source", "")) in ("kugou", "qqmusic")
                   and not self._local_retry_active and time.monotonic() >= self._local_retry_at):
                 self._retry_local_lyrics(key, snapshot)
+            elif (not self.overlay.lyrics.lines and not self.overlay.lyrics.instrumental
+                  and not self._lookup_pending and time.monotonic() >= self._online_retry_at
+                  and "kugou" not in snapshot.get("source", "").lower()):
+                self.lookup(key)
         elif not self._manual:
             if not self._missing_at:
                 self._missing_at = time.monotonic()
@@ -320,6 +342,7 @@ class Controller:
 
     def lookup(self, key, force=False):
         self._request += 1
+        self._lookup_pending = True
         request = self._request
         self._local_retry_at = time.monotonic() + .1
         snapshot = self.overlay.snapshot
@@ -330,31 +353,41 @@ class Controller:
             except OSError:
                 pass
         worker = Worker(self.provider.automatic, snapshot.get("title", ""), snapshot.get("artist", ""),
-                        snapshot.get("duration", 0), key, "kugou" in snapshot.get("source", "").lower())
+                        snapshot.get("duration", 0), key, "kugou" in snapshot.get("source", "").lower(), snapshot.get("source", ""))
         worker.signals.done.connect(lambda lyrics: self._lookup_done(request, key, lyrics))
         worker.signals.failed.connect(lambda message: self._lookup_failed(request, key, message))
         self.pool.start(worker)
 
     def _lookup_done(self, request, key, lyrics):
         if request == self._request and key == self._key:
+            self._lookup_pending = False
+            self._online_retry_at = time.monotonic() + 15
             self.overlay.set_lyrics(lyrics)
             self.dialog.subtitle.setText(f"当前歌词来源：{lyrics.source or '本地'}")
 
     def _lookup_failed(self, request, key, message):
         if request == self._request and key == self._key:
+            self._lookup_pending = False
+            self._online_retry_at = time.monotonic() + 15
             self.overlay.status = "暂未找到同步歌词 · 请在设置中搜索或导入"
             self.show_notice(message)
 
     def _retry_local_lyrics(self, key, snapshot):
         """KuGou may write its KRC after the song metadata has already changed."""
-        self._local_retry_at = time.monotonic() + .15
+        self._local_retry_at = time.monotonic() + .5
         self._local_retry_active = True
-        worker = Worker(local_lyrics, snapshot.get("title", ""), snapshot.get("artist", ""))
+        kind = player_kind(snapshot.get("source", ""))
+        reader = local_qq_lyrics if kind == "qqmusic" else local_lyrics
+        worker = Worker(reader, snapshot.get("title", ""), snapshot.get("artist", ""))
         def complete(lyrics):
-            if key != self._key or not lyrics or self.overlay.lyrics.lines:
+            if key != self._key or not lyrics or (self.overlay.lyrics.source == lyrics.source and self.overlay.lyrics.revision == lyrics.revision):
                 return
             self._request += 1  # Ignore a slower network failure for this song.
-            self.overlay.set_lyrics(lyrics)
+            if self.overlay.lyrics.source == lyrics.source:
+                self.overlay.lyrics = lyrics
+                self.overlay.update()
+            else:
+                self.overlay.set_lyrics(lyrics)
             self.dialog.subtitle.setText(f"当前歌词来源：{lyrics.source}")
             try:
                 self.provider.save(key, lyrics)
@@ -414,10 +447,12 @@ class Controller:
         lyrics = self.overlay.lyrics
         content = ""
         if self._visible and lyrics.lines:
-            index = lyrics.index_at(self.overlay.position_seconds() + settings.offset)
+            index = lyrics.index_at(self.overlay.lyric_seconds() + settings.offset)
             count = settings.rtss_lines
             first = max(0, index - count // 2)
-            content = "\n".join(("▶ " if i == index else "  ") + line.text for i, line in enumerate(lyrics.lines[first:first + count], first))
+            content = "\n".join(("▶ " if i == index else "  ") + line.text +
+                      ("\n  " + line.translation if settings.translation and line.translation else "")
+                      for i, line in enumerate(lyrics.lines[first:first + count], first))
         success = self.rtss.write(content)
         self.dialog.rtss_status.setText(self.rtss.status)
         if not success:
@@ -442,6 +477,7 @@ class Controller:
         log.info("Closing desktop application")
         self.cancel_preview()
         self.game_timer.stop()
+        self.gc_timer.stop()
         self.rtss.close()
         self.hotkey.close()
         self.save_geometry()
@@ -457,11 +493,13 @@ class Controller:
 
 def main():
     global _fault_stream
+    gc.disable()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     _fault_stream = (DATA_DIR / "crash.log").open("a", encoding="utf-8")
     faulthandler.enable(file=_fault_stream, all_threads=True)
     handler = RotatingFileHandler(DATA_DIR / "app.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
-    logging.basicConfig(handlers=[handler], level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(handlers=[handler], level=logging.DEBUG if "--diagnostics" in sys.argv else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     def log_ui_exception(exc_type, exc_value, traceback):
         log.error("Unhandled UI callback error", exc_info=(exc_type, exc_value, traceback))
     sys.excepthook = log_ui_exception
@@ -492,7 +530,10 @@ def main():
         def finish_smoke():
             if "--diagnostics" in sys.argv:
                 report = dict(controller.overlay.snapshot)
-                report.update(lyric_source=controller.overlay.lyrics.source, lyric_lines=len(controller.overlay.lyrics.lines), lyric_status=controller.overlay.status)
+                report.update(lyric_source=controller.overlay.lyrics.source, lyric_lines=len(controller.overlay.lyrics.lines), lyric_status=controller.overlay.status,
+                              translated_lines=sum(bool(line.translation) for line in controller.overlay.lyrics.lines),
+                              word_timed_lines=sum(bool(line.words) for line in controller.overlay.lyrics.lines),
+                              translation_enabled=controller.settings.translation, auto_sync_enabled=controller.settings.auto_sync)
                 (DATA_DIR / "diagnostics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf-8")
             app.exit(0)
         QTimer.singleShot(9000 if "--diagnostics" in sys.argv else 4500, finish_smoke)

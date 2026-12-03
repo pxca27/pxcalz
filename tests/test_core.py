@@ -5,8 +5,9 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
-from app.core import LyricLine, Lyrics, Settings, parse_lrc
+from app.core import LyricLine, LyricWord, Lyrics, Settings, parse_lrc, is_credit_line
 from app.lyrics import LyricProvider
 from app.native import shortcut_parts
 from app.rtss import read_layout, RtssOutput
@@ -15,6 +16,40 @@ from PySide6.QtCore import QPointF
 
 
 class LyricTests(unittest.TestCase):
+    def test_two_short_repetitions_scroll_as_one_with_separate_word_cues(self):
+        lyrics = Lyrics(lines=[LyricLine(10,'我爱你',1,[LyricWord(0,1,'我爱你')], 'I love you'),
+                              LyricLine(12,'我爱你',1,[LyricWord(0,1,'我爱你')], 'I love you'),
+                              LyricLine(16,'接下来这句继续唱')])
+        self.assertEqual(len(lyrics.lines),2)
+        line = lyrics.lines[0]
+        self.assertEqual(line.text,'我爱你 我爱你')
+        self.assertEqual(line.translation,'I love you I love you')
+        self.assertEqual(lyrics.index_at(10.5),0)
+        self.assertEqual(lyrics.index_at(12.5),0)
+        self.assertEqual(line.sung_characters(10.5,16),1.5)
+        self.assertEqual(line.sung_characters(11.5,16),3)
+        self.assertEqual(line.sung_characters(12.5,16),5.5)
+        self.assertEqual(Lyrics.from_dict(lyrics.to_dict()).lines,lyrics.lines)
+
+    def test_repeated_phrases_far_apart_are_separate_sentences(self):
+        lyrics = Lyrics(lines=[LyricLine(10,'我爱你'),LyricLine(30,'我爱你')])
+        self.assertEqual(len(lyrics.lines),2)
+
+    def test_native_and_online_jobs_can_save_same_song_concurrently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            providers = [LyricProvider(Path(tmp)), LyricProvider(Path(tmp))]
+            lyrics = Lyrics('歌曲', '歌手', [LyricLine(1, '完整歌词')])
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda i: providers[i % 2].save('same-song', lyrics), range(24)))
+            self.assertTrue(all(results))
+            self.assertEqual(providers[0].cached('same-song').to_dict(), lyrics.to_dict())
+            self.assertEqual(list(Path(tmp).glob('*.tmp')), [])
+    def test_production_credits_are_identified_but_preserved(self):
+        lines = [LyricLine(20.3, '混音/母带工作室：示例'), LyricLine(20.35, '企划：示例'),
+                 LyricLine(20.4, '发行：示例'), LyricLine(20.56, '你的光芒闪耀像是 gold')]
+        self.assertEqual([is_credit_line(line) for line in lines], [True,True,True,False])
+        parsed = parse_lrc('[00:01]词：示例\n[00:03]故事开始在最初的那个梦中')
+        self.assertEqual([line.text for line in parsed], ['词：示例','故事开始在最初的那个梦中'])
     def test_repeated_timestamps_precision_and_offset(self):
         lines = parse_lrc("\ufeff[ti:测试]\n[offset:-500]\n[00:01.50][01:02.123]同一句\n[00:03:25]下一句\n[00:99]忽略\n")
         self.assertEqual([(line.time, line.text) for line in lines], [(1.0, "同一句"), (2.75, "下一句"), (61.623, "同一句")])

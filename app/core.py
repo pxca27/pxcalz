@@ -41,6 +41,8 @@ class Settings:
     perspective: int = 18
     vertical_perspective: int = 0
     simplified: bool = True
+    translation: bool = True
+    auto_sync: bool = True
     locked: bool = False
     shortcut: str = "Ctrl+Alt+L"
     offset: float = 0.0
@@ -118,6 +120,7 @@ class LyricLine:
     text: str
     duration: float = 0
     words: list[LyricWord] = field(default_factory=list)
+    translation: str = ""
 
     def sung_characters(self, seconds: float, end: float) -> float:
         """Preserve KRC syllable timing; ordinary LRC interpolates within a line."""
@@ -134,6 +137,33 @@ class LyricLine:
         return len(self.text) * max(0, min(1, elapsed / duration))
 
 
+def group_repeated_phrases(lines):
+    """Keep two adjacent short repetitions in one visual lyric unit."""
+    result = []
+    index = 0
+    while index < len(lines):
+        first = lines[index]
+        if index + 1 < len(lines):
+            second = lines[index + 1]
+            phrase = normalize(first.text)
+            gap = second.time - first.time
+            if (1 < len(phrase) <= 6 and phrase == normalize(second.text)
+                    and .05 <= gap <= 3 and not is_credit_line(first)
+                    and first.text.strip() == second.text.strip()):
+                first_words = list(first.words) or [LyricWord(0, first.duration or gap, first.text)]
+                second_duration = second.duration or (lines[index + 2].time - second.time if index + 2 < len(lines) else gap)
+                second_words = list(second.words) or [LyricWord(0, max(.1,second_duration), second.text)]
+                words = first_words + [LyricWord(gap,0,' ')] + [LyricWord(gap + word.offset,word.duration,word.text) for word in second_words]
+                translation = ' '.join(text for text in (first.translation,second.translation) if text)
+                result.append(LyricLine(first.time,first.text + ' ' + second.text,
+                                       max(first.duration,gap + max(.1,second_duration)),words,translation))
+                index += 2
+                continue
+        result.append(first)
+        index += 1
+    return result
+
+
 @dataclass
 class Lyrics:
     title: str = ""
@@ -142,6 +172,10 @@ class Lyrics:
     plain: str = ""
     source: str = ""
     instrumental: bool = False
+    revision: str = ""
+
+    def __post_init__(self):
+        self.lines = group_repeated_phrases(self.lines)
 
     def index_at(self, seconds: float):
         return bisect.bisect_right([line.time for line in self.lines], seconds) - 1
@@ -159,6 +193,14 @@ class Lyrics:
             lines.append(LyricLine(**item))
         value["lines"] = lines
         return cls(**value)
+
+
+def is_credit_line(line):
+    """Identify introductory production text without removing it."""
+    credits = re.compile(r'^(?:作?词(?:Lyrics)?|作?曲(?:Music)?|编曲(?:Arranger)?|制作人(?:Produced\s*by)?|制作|录音(?:工作室)?|混音(?:/母带工作室)?|母带(?:工作室)?|发行|出品人?|监制|吉他|贝斯|鼓|笛子|古筝|弦乐|和声(?:编写)?|音频编辑|原唱|演唱|企划|统筹|宣传|推广|营销|封面|视觉设计|OP(?:/SP)?|SP|Lyrics|Composer|Arranger|Produced\s*by)\s*[:：]', re.I)
+    return bool(credits.match(line.text.strip()) or (('著作权人' in line.text or '著作人' in line.text) and '许可' in line.text)
+                or re.match(r'^(?:Arranged|Produced|Written|Composed)\s+by\b',line.text.strip(),re.I)
+                or re.search(r'企划.*专辑|专辑[「《]|本(?:歌曲|作品).*由.*(?:发行|出品)',line.text))
 
 
 def parse_lrc(text: str) -> list[LyricLine]:

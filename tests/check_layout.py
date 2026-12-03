@@ -8,7 +8,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from app.core import LyricLine, Lyrics, Settings
-from app.lyric_layout import block_flow, paint_block, scroll_anchor, wrap_lyric
+from app.lyric_layout import block_flow, paint_block, scroll_anchor, wrap_lyric, index_at_anchor
 from app.overlay import Overlay
 from app.preview_widget import LyricPreview
 
@@ -32,6 +32,13 @@ def main():
     centers, sizes = block_flow([block, wrapped], 10, 600)
     assert centers[1] - sizes[1] / 2 >= centers[0] + sizes[0] / 2 + 9.99
     assert abs(scroll_anchor(centers, .5) - (centers[0] + centers[1]) / 2) < .0001
+    # A tall production row must not abruptly change intro velocity when its
+    # row boundary is crossed. Progress maps to pixel distance across the intro.
+    irregular = (10,40,210,240)
+    anchors = [scroll_anchor(irregular,position,3) for position in (0,.75,1.5,2.25,3)]
+    assert anchors == [10,67.5,125,182.5,240]
+    assert index_at_anchor(irregular,125) > 1
+    assert scroll_anchor(irregular,index_at_anchor(irregular,125)) == 125
 
     # Inspect each wrapped row's highlight, including the transition into row 2.
     calls = []
@@ -65,7 +72,9 @@ def main():
     def record(painter, value, *args, **kwargs):
         seen.append(value)
         return original(painter, value, *args, **kwargs)
-    with patch.object(overlay, "_draw_text", side_effect=record):
+    # A Mock stores arguments and would retain the active QPainter after
+    # paintEvent returns. Replace the callback without retaining native objects.
+    with patch.object(overlay, "_draw_text", new=record):
         shot = overlay.grab()
     actual_font = QFont(overlay.settings.font_family)
     actual_font.setPixelSize(round(overlay.settings.font_size * overlay.settings.scale))

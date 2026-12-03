@@ -7,6 +7,9 @@ import time
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QThread, Signal
+from .players import player_kind, player_name
+from .core import normalize
+from .timeline import SampleClock, verified_system_position
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +28,10 @@ class MediaMonitor(QThread):
         self._properties = None
         self._properties_at = 0
         self._kugou = None
+        self._bridges = {}
+        self._native_clock = SampleClock()
+        self.auto_sync = True
+        self._seeking_until = 0
 
     def command(self, action, value=None):
         self.commands.put((action, value))
@@ -41,6 +48,21 @@ class MediaMonitor(QThread):
         finally:
             if self._kugou:
                 self._kugou.close()
+            for bridge in self._bridges.values():
+                bridge.close()
+
+    def _bridge(self, source):
+        from .kugou_worker import KugouClient
+        kind = player_kind(source)
+        if kind == "kugou":
+            if self._kugou is None:
+                self._kugou = KugouClient()
+            return self._kugou
+        if kind:
+            if kind not in self._bridges:
+                self._bridges[kind] = KugouClient(kind)
+            return self._bridges[kind]
+        return None
 
     def _peak(self):
         # No comtypes pointers may enter this process: lyric pool threads can
@@ -57,13 +79,26 @@ class MediaMonitor(QThread):
         if action == "source":
             self.preferred = value or ""
             return
+        if action == "sync":
+            self.auto_sync = bool(value)
+            self._native_clock = SampleClock()
+            return
+        if action == "seek":
+            self._native_clock = SampleClock()
+            self._seeking_until = time.monotonic() + .8
         if not session:
             self.notice.emit("没有可控制的播放器，请先打开音乐播放器并播放歌曲。")
             return
-        if "kugou" in session.source_app_user_model_id.lower() and self._kugou and action in ("seek", "repeat", "volume"):
-            if self._kugou.command(action, value):
+        bridge = self._bridge(session.source_app_user_model_id)
+        if bridge and action in ("seek", "repeat", "volume"):
+            if action == 'seek' and player_kind(session.source_app_user_model_id) == 'qqmusic':
+                native = bridge.snapshot or {}
+                if native.get('duration', 0) > 0:
+                    value = dict(seconds=value, duration=native['duration'], title=native.get('title'),
+                                 playing=int(session.get_playback_info().playback_status) == 4)
+            if bridge.command(action, value):
                 return
-            self.notice.emit("酷狗当前界面未开放这项控制，请在酷狗中设置。")
+            self.notice.emit("播放器当前界面未开放这项控制，请恢复播放器主窗口。")
             return
         result = True
         if action == "toggle":
@@ -113,9 +148,12 @@ class MediaMonitor(QThread):
                 else:
                     current = manager.get_current_session() if manager else None
                     playing = [s for s in sessions if int(s.get_playback_info().playback_status) == 4]
-                    session = next((s for s in playing if "kugou" in s.source_app_user_model_id.lower()), None)
+                    supported = [s for s in playing if player_kind(s.source_app_user_model_id)]
+                    session = next((s for s in supported if current and s.source_app_user_model_id == current.source_app_user_model_id), None)
+                    session = session or (supported[0] if supported else None)
                     session = session or next((s for s in playing if current and s.source_app_user_model_id == current.source_app_user_model_id), None)
                     session = session or (playing[0] if playing else current)
+                    session = session or next((s for s in sessions if player_kind(s.source_app_user_model_id)), None)
                 self._session = session
                 result = {"available": False, "sources": sources, "audible": self._peak(), "at": time.monotonic()}
                 if session:
@@ -147,17 +185,37 @@ class MediaMonitor(QThread):
                                   can_repeat=controls.is_repeat_enabled, can_seek=controls.is_playback_position_enabled,
                                   can_next=controls.is_next_enabled, can_previous=controls.is_previous_enabled,
                                   can_toggle=controls.is_play_pause_toggle_enabled, at=time.monotonic())
-                    if "kugou" in source.lower():
-                        if self._kugou is None:
-                            from .kugou_worker import KugouClient
-                            self._kugou = KugouClient()
-                        direct = self._kugou.read()
-                        if direct:
+                    result["lyric_offset"] = max(0, timeline.start_time.total_seconds()) if valid_timeline else 0
+                    bridge = self._bridge(source)
+                    if bridge:
+                        direct = bridge.read()
+                        if direct and normalize(direct.get("title", "")) == normalize(props.title):
+                            direct = dict(direct)
+                            if player_kind(source) in ("qqmusic", "netease"):
+                                # The native document can lag a pause/track
+                                # notification; SMTC owns playback state.
+                                direct.pop("playing", None)
+                            if player_kind(source) == "qqmusic" and valid_timeline:
+                                # QQ's SMTC clock has millisecond precision;
+                                # its native adapter adds seek and repeat.
+                                if direct.get('timeline_valid') and direct.get('duration', 0) > 0:
+                                    # Native labels describe the actual playable
+                                    # window. SMTC may still describe the previous
+                                    # preview/full-track state after a transition.
+                                    native_end = direct['duration']
+                                    result['duration'] = duration if abs(native_end - duration) < 1 else native_end
+                                result['position'] = min(result['duration'], verified_system_position(result['position'], direct, playing, result['at']))
+                                for field in ("position", "duration", "at", "timeline_valid"):
+                                    direct.pop(field, None)
                             result.update(direct)
-                        while self._kugou.command_results:
-                            action, succeeded = self._kugou.command_results.pop(0)
+                        result["player"] = player_kind(source)
+                        if self.auto_sync:
+                            result = self._native_clock.apply(result)
+                        result["auto_sync"] = self.auto_sync
+                        while bridge.command_results:
+                            action, succeeded = bridge.command_results.pop(0)
                             if not succeeded:
-                                self.notice.emit("酷狗没有接受这项操作，请确认酷狗窗口可用。")
+                                self.notice.emit(player_name(source) + "没有接受这项操作，请确认主窗口可用。")
                 self.snapshot.emit(result)
                 last_error = ""
             except Exception as exc:
@@ -168,4 +226,4 @@ class MediaMonitor(QThread):
                 manager = None
                 self._session = None
                 retry_at = time.monotonic() + 5
-            await asyncio.sleep(.08 if self._session and "kugou" in self._session.source_app_user_model_id.lower() else .3)
+            await asyncio.sleep(.08 if self._session and player_kind(self._session.source_app_user_model_id) else .3)

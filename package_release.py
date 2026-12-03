@@ -6,12 +6,12 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "发布包"
 SOURCE_FILES = ["README.md", "LICENSE", ".gitignore", ".gitattributes", "requirements.txt", "run.py",
-                "build.ps1", "download_fonts.py", "package_release.py", "preview.py", "使用说明.md", "CHANGELOG.md"]
+                "build.ps1", "download_fonts.py", "package_release.py", "preview.py", "使用说明.md", "CHANGELOG.md", "THIRD_PARTY.md", "测试记录.md"]
 
 
-def build_archives(source_only=False):
+def build_archives(source_only=False, portable=None):
     OUTPUT.mkdir(exist_ok=True)
-    portable = ROOT / "dist" / "浮光歌词"
+    portable = Path(portable) if portable else ROOT / "dist" / "浮光歌词"
     generated = []
     if not source_only:
         if not (portable / "浮光歌词.exe").is_file():
@@ -25,7 +25,7 @@ def build_archives(source_only=False):
                 archive.write(path, Path("浮光歌词") / relative)
         generated.append(portable_archive)
     selected = [ROOT / path for path in SOURCE_FILES]
-    for directory in [ROOT / "app", ROOT / "tests", ROOT / ".github"]:
+    for directory in [ROOT / "app", ROOT / "tests", ROOT / ".github", ROOT / "docs"]:
         selected.extend(path for path in directory.rglob("*") if path.is_file() and "__pycache__" not in path.parts)
     selected.extend((ROOT / "assets" / "fonts").glob("*/OFL.txt"))
     selected.append(ROOT / "assets" / "app.ico")
@@ -49,4 +49,6 @@ def build_archives(source_only=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-only", action="store_true", help="Package clean source without requiring a built executable")
-    build_archives(source_only=parser.parse_args().source_only)
+    parser.add_argument("--portable-dir", type=Path, help="Package a portable build from an alternate output directory")
+    args = parser.parse_args()
+    build_archives(source_only=args.source_only, portable=args.portable_dir)

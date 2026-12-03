@@ -7,4 +7,5 @@ winrt-Windows.Media==3.2.1
 pycaw==20260927
 pyinstaller==6.22.3
 pywinauto==0.6.9
+psutil==7.2.2
 opencc-python-reimplemented==0.1.7

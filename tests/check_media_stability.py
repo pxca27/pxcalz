@@ -10,10 +10,11 @@ from app.kugou import parse_krc
 from app.kugou_worker import KugouClient
 from app.lyrics import Worker
 from app.media import MediaMonitor
+from app.players import player_kind
 
 
-def orphan_owner(pipe):
-    client = KugouClient()
+def orphan_owner(pipe, source="kugou"):
+    client = KugouClient(source)
     try:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -55,10 +56,14 @@ def main():
             time.sleep(.005)
         raise AssertionError(snapshots[-1] if snapshots else "No snapshots")
     helper = None
+    bridge = None
     monitor.start()
     try:
-        pump_until(lambda: snapshots and snapshots[-1].get("timeline_valid"))
-        helper = monitor._kugou.process
+        pump_until(lambda: snapshots and snapshots[-1].get("timeline_valid") and player_kind(snapshots[-1].get("source")))
+        source = player_kind(snapshots[-1]["source"])
+        bridge = monitor._kugou if source == "kugou" else monitor._bridges[source]
+        pump_until(lambda: bridge.snapshot is not None)
+        helper = bridge.process
         for _ in range(18):
             worker = Worker(lyric_gc)
             worker.signals.done.connect(completed.append)
@@ -71,14 +76,14 @@ def main():
         helper.terminate()
         helper.join(2)
         def recovered():
-            process = monitor._kugou.process
-            state = monitor._kugou.snapshot
+            process = bridge.process
+            state = bridge.snapshot
             return (process is not None and process is not helper and process.is_alive()
-                    and state is not None and state.get("at", 0) >= monitor._kugou.started
+                    and state is not None and state.get("at", 0) >= bridge.started
                     and snapshots[-1].get("timeline_valid"))
         pump_until(recovered)
         assert monitor.isRunning()
-        helper = monitor._kugou.process
+        helper = bridge.process
         print(f"Lyric GC stress survived; native helper restarted as PID {helper.pid}.", flush=True)
     finally:
         monitor.stop()
@@ -87,7 +92,7 @@ def main():
     assert helper is not None and not helper.is_alive()
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
-    owner = context.Process(target=orphan_owner, args=(sender,))
+    owner = context.Process(target=orphan_owner, args=(sender, source))
     owner.start()
     try:
         assert receiver.poll(10)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from functools import lru_cache
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QIcon, QLinearGradient, QPainter,
@@ -12,7 +13,17 @@ from .core import Lyrics, Settings, format_time
 from .native import click_through, raise_overlay
 from .text_transform import lyric_transform
 from .chinese import simplified
-from .lyric_layout import wrap_lyric, block_flow, scroll_anchor, paint_block
+from .lyric_layout import wrap_lyric, block_flow, scroll_anchor, paint_block, index_at_anchor
+from .timeline import prelude_scroll
+
+
+@lru_cache(maxsize=2048)
+def _glyph_outline(text, font_key):
+    font = QFont()
+    font.fromString(font_key)
+    path = QPainterPath()
+    path.addText(QPointF(0, 0), font, text)
+    return path
 
 
 def draw_icon(painter, name, color="#DDE5F0"):
@@ -181,6 +192,8 @@ class Overlay(QWidget):
         self._scroll_from = -1.0
         self._scroll_target = -1
         self._scroll_started = 0
+        self._intro_active = False
+        self._intro_target = 0
         self._last_raise = 0
         self.allow_raise = lambda: True
         self._last_progress = 0
@@ -190,6 +203,12 @@ class Overlay(QWidget):
         self._control_rects = {}
         self._progress_drag = False
         self._pending_seek = None
+        self._seek_sent_at = 0
+        self._seek_identity = None
+        self._seek_settle = 0
+        self._seek_settle_at = 0
+        self._seek_settle_duration = .25
+        self._seek_was_playing = False
         self._hover_control = None
         self._pressed_control = None
         self._feedback = {}
@@ -271,6 +290,7 @@ class Overlay(QWidget):
         self._scroll_from = -1
         self._scroll_target = -1
         self._plain_index = 0
+        self._intro_active = False
         self.update()
 
     def notify(self, text):
@@ -279,11 +299,33 @@ class Overlay(QWidget):
         self.update()
 
     def position_seconds(self):
+        now = time.monotonic()
         result = self.snapshot.get("position", 0)
         if self.snapshot.get("playing") and self.snapshot.get("timeline_valid", True):
-            result += max(0, time.monotonic() - self.snapshot.get("at", time.monotonic())) * self.snapshot.get("rate", 1)
+            result += max(0, now - self.snapshot.get("at", now)) * self.snapshot.get("rate", 1)
         duration = self.snapshot.get("duration", 0)
+        identity = tuple(self.snapshot.get(key) for key in ('source', 'title', 'artist', 'duration'))
+        if self._pending_seek is not None:
+            if self._progress_drag:
+                return self._pending_seek
+            age = now - self._seek_sent_at
+            optimistic = self._pending_seek + (max(0, age) * self.snapshot.get('rate', 1) if self._seek_was_playing else 0)
+            if identity != self._seek_identity or age > 2.5:
+                self._pending_seek = None
+            elif abs(result - optimistic) <= 1.5 and self.snapshot.get('at', 0) >= self._seek_sent_at:
+                self._pending_seek = None
+                self._seek_settle = optimistic - result
+                self._seek_settle_at = now
+                self._seek_settle_duration = max(.25, abs(self._seek_settle) * 3)
+            else:
+                return max(0, min(optimistic, duration)) if duration else max(0, optimistic)
+        fraction = min(1, max(0, (now - self._seek_settle_at) / self._seek_settle_duration))
+        result += self._seek_settle * (1 - fraction) ** 2
         return min(result, duration) if duration else result
+
+    def lyric_seconds(self):
+        from .timeline import lyric_clock
+        return lyric_clock(self.position_seconds(), self.snapshot)
 
     def _advance_scroll(self, index, now):
         if index != self._scroll_target:
@@ -339,12 +381,25 @@ class Overlay(QWidget):
         if now - self._last_raise > 2 and self.allow_raise():
             raise_overlay(int(self.winId()))
             self._last_raise = now
-        position = self.position_seconds() + self.settings.offset
+        position = self.lyric_seconds() + self.settings.offset
         index = self.lyrics.index_at(position) if self.lyrics.lines else self._plain_index
+        intro = prelude_scroll(self.lyrics, position) if self.lyrics.lines else None
         if not self.snapshot.get("timeline_valid", True):
             index = -1
+            intro = None
+        if intro:
+            self._scroll, index, self._intro_target = intro
+            self._intro_active = True
+            self._scroll_from = self._scroll
+            self._scroll_target = index
+        else:
+            if self._intro_active:
+                self._scroll = self._scroll_from = float(self._intro_target)
+                self._scroll_target = self._intro_target
+                self._scroll_started = now - .48
+                self._intro_active = False
+            self._advance_scroll(index, now)
         self._index = index
-        self._advance_scroll(index, now)
         if inside and now - self._last_progress > .2:
             self._last_progress = now
             title = self.snapshot.get("title") or "浮光歌词"
@@ -375,8 +430,7 @@ class Overlay(QWidget):
         font = QFont(font)
         font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
-        path = QPainterPath()
-        path.addText(QPointF(x, baseline), font, text)
+        path = _glyph_outline(text, font.toString()).translated(x, baseline)
         stroke = max(.8, min(1.6, font.pixelSize() * .055))
         painter.setPen(QPen(QColor(0, 0, 0, int(210 * alpha)), stroke, Qt.PenStyle.SolidLine,
                             Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -384,9 +438,7 @@ class Overlay(QWidget):
         painter.drawPath(path)
         color = QColor(color)
         color.setAlphaF(max(0, min(1, alpha)))
-        painter.setFont(font)
-        painter.setPen(color)
-        painter.drawText(QPointF(x, baseline), text)
+        painter.fillPath(path, color)
         if highlight is not None and highlight > 0:
             metrics = QFontMetricsF(font)
             whole = min(len(text), int(highlight))
@@ -401,8 +453,10 @@ class Overlay(QWidget):
             brush = QLinearGradient(x, 0, x + width, 0)
             brush.setColorAt(max(0, min(1, (edge - 2) / width)), accent)
             brush.setColorAt(max(.0001, min(1, (edge + 2) / width)), clear if edge < width else accent)
-            painter.setPen(QPen(QBrush(brush), 0))
-            painter.drawText(QPointF(x, baseline), text)
+            # Projected drawText can restart the gradient for fallback-font
+            # runs (e.g. Chinese plus Jackson), creating a second sung prefix.
+            # Fill the shared glyph geometry once in the row's coordinates.
+            painter.fillPath(path, QBrush(brush))
 
     def display_text(self, text):
         return simplified(text) if self.settings.simplified else text
@@ -485,7 +539,7 @@ class Overlay(QWidget):
         painter.setPen(QPen(QColor(self.settings.normal_color), 1.4))
         painter.drawLine(QPointF(left, progress_y), QPointF(left + control_width, progress_y))
         duration = current.get("duration", 0)
-        shown_position = self._pending_seek if self._progress_drag and self._pending_seek is not None else self.position_seconds()
+        shown_position = self.position_seconds()
         progress = min(1, max(0, shown_position / duration)) if duration else 0
         painter.setPen(QPen(QColor(self.settings.color), 2))
         painter.drawLine(QPointF(left, progress_y), QPointF(left + control_width * progress, progress_y))
@@ -493,7 +547,7 @@ class Overlay(QWidget):
         painter.drawEllipse(QPointF(left + control_width * progress, progress_y), 2.5 + 1.5 * self._feedback.get("seek", 0), 2.5 + 1.5 * self._feedback.get("seek", 0))
         time_font = QFont(font)
         time_font.setPixelSize(max(9, round(10 * ratio)))
-        status = f"{format_time(shown_position)} / {format_time(duration)}" if current.get("timeline_valid", True) else "等待酷狗实时进度"
+        status = f"{format_time(shown_position)} / {format_time(duration)}" if current.get("timeline_valid", True) else "等待播放器实时进度"
         status_width = QFontMetrics(time_font).horizontalAdvance(status)
         self._draw_text(painter, status, left + control_width - status_width, progress_y + 15 * ratio,
                         time_font, self.settings.normal_color, .95)
@@ -544,12 +598,16 @@ class Overlay(QWidget):
         painter.setClipRect(QRectF(8, clip_top, self.width() - 16, max(0, self.height() - 26 - clip_top)), Qt.ClipOperation.IntersectClip)
         if lines or plain:
             texts = [self.display_text(line.text) for line in lines] if lines else [self.display_text(text) for text in plain]
-            blocks = [wrap_lyric(text, font, (self.width() - 38) / 1.08) for text in texts]
+            blocks = [wrap_lyric(text, font, (self.width() - 38) / 1.08,
+                      self.display_text(lines[index].translation) if lines and self.settings.translation else "")
+                      for index, text in enumerate(texts)]
             max_block_height = max(1, self.height() - 26 - clip_top)
             centers, sizes = block_flow(blocks, gap, max_block_height)
             visible_center = max(0, self._scroll)
-            anchor = scroll_anchor(centers, visible_center)
-            focus = max(0, self._index)
+            anchor = scroll_anchor(centers, visible_center, self._intro_target if self._intro_active else None)
+            if self._intro_active:
+                visible_center = index_at_anchor(centers,anchor)
+            focus = self._intro_target if self._intro_active else max(0,self._index)
             focus = min(focus, len(blocks) - 1)
             center_y = max(clip_top + sizes[focus] / 2,
                            min(self.height() - 26 - sizes[focus] / 2, center_y))
@@ -576,8 +634,8 @@ class Overlay(QWidget):
                 if current and lines:
                     line = lines[i]
                     end = next((other.time for other in lines[i + 1:] if other.time > line.time),
-                               self.snapshot.get("duration") or line.time + 5)
-                    highlight = line.sung_characters(self.position_seconds() + self.settings.offset, end)
+                               max(line.time + 5, self.snapshot.get("duration", 0) + self.snapshot.get("lyric_offset", 0)))
+                    highlight = line.sung_characters(self.lyric_seconds() + self.settings.offset, end)
                 color = self.settings.color if i < self._index else self.settings.normal_color
                 paint_block(self, painter, block, font, self.width(), y, text_scale, color, alpha, highlight)
         else:
@@ -653,7 +711,6 @@ class Overlay(QWidget):
         if self._progress_drag:
             self._progress_drag = False
             self._seek_point(event.position())
-            self._pending_seek = None
             self._released_control, self._released_at = "seek", time.monotonic()
             self.update()
             return
@@ -682,6 +739,11 @@ class Overlay(QWidget):
                 self._pending_seek = seconds
                 self.update()
             else:
+                self._pending_seek = seconds
+                self._seek_sent_at = time.monotonic()
+                self._seek_identity = tuple(self.snapshot.get(key) for key in ('source', 'title', 'artist', 'duration'))
+                self._seek_was_playing = bool(self.snapshot.get('playing'))
+                self._seek_settle = 0
                 self.seek_requested.emit(seconds)
 
     def _open_volume(self):

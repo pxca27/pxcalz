@@ -5,8 +5,10 @@ No process-memory access, injected code or guessed playback clock.
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
 from collections import deque
 import logging
+import json
 import os
 from pathlib import Path
 import re
@@ -14,6 +16,8 @@ import time
 import zlib
 
 from .core import LyricLine, LyricWord, Lyrics, normalize
+from .timeline import playback_window
+from .songmatch import title_matches, singer_matches
 
 log = logging.getLogger(__name__)
 KRC_KEY = bytes([64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105])
@@ -46,6 +50,18 @@ def parse_krc(text):
                 words = []
             lines.append(LyricLine((int(match[1]) + shift) / 1000, content,
                                   int(match[2]) / 1000, words))
+    language = re.search(r"\[language:([^\]]+)\]", text)
+    if language:
+        try:
+            data = json.loads(base64.b64decode(language[1]).decode('utf-8'))
+            translated = next((item['lyricContent'] for item in data.get('content', []) if item.get('type') == 1), [])
+            # KRC translation arrays correspond to lyric rows in file order.
+            for line, values in zip(lines, translated):
+                value = ' '.join(values) if isinstance(values, list) else str(values)
+                if value.strip() and value.strip() != line.text.strip():
+                    line.translation = value.strip()
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            log.debug('KRC translation unavailable', exc_info=True)
     return sorted(lines, key=lambda line: line.time)
 
 
@@ -97,7 +113,38 @@ def local_lyrics(title, artist):
                 return Lyrics(title, artist, lines, source="酷狗本地 KRC")
         except (OSError, ValueError, zlib.error, UnicodeError):
             log.debug("Unreadable local KRC", exc_info=True)
+    for record in krc_cache_records():
+        if title_matches(title, record['title']) and singer_matches(artist, record['artist']):
+            lyrics = record['lyrics']
+            return Lyrics(title, artist, lyrics.lines, source=lyrics.source, revision=lyrics.revision)
     return None
+
+
+@lru_cache(maxsize=512)
+def _krc_document(path, modified, size):
+    content = decode_krc(Path(path).read_bytes())
+    title = re.search(r'\[ti:([^\]\r\n]*)\]', content, re.I)
+    artist = re.search(r'\[ar:([^\]\r\n]*)\]', content, re.I)
+    return parse_krc(content), title[1] if title else '', artist[1] if artist else ''
+
+
+def krc_cache_records():
+    for directory in lyric_directories():
+        for path in directory.glob('*.krc'):
+            try:
+                stat = path.stat()
+                if stat.st_size > 4 * 1024 * 1024:
+                    continue
+                lines, title, artist = _krc_document(str(path), stat.st_mtime_ns, stat.st_size)
+                filename = re.sub(r'-[0-9a-fA-F]{32}-.*$', '', path.stem)
+                parts = filename.split(' - ', 1)
+                file_artist, file_title = parts if len(parts) == 2 else ('', '')
+                if lines:
+                    lyrics = Lyrics(file_title or title, file_artist or artist, lines, source='酷狗本地 KRC',
+                                    revision=path.name + ':' + str(stat.st_mtime_ns))
+                    yield dict(path=path, title=lyrics.title, artist=lyrics.artist, duration=0, lyrics=lyrics)
+            except (OSError, ValueError, zlib.error, UnicodeError):
+                continue
 
 
 class KugouBridge:
@@ -178,7 +225,9 @@ class KugouBridge:
             value = self.slider.iface_range_value
             sampled_at = time.monotonic()
             # KuGou exposes hundredths of a second, not milliseconds.
-            position, duration = value.CurrentValue / 100, value.CurrentMaximum / 100
+            absolute_position = value.CurrentValue / 100
+            window = playback_window(absolute_position, value.CurrentMinimum / 100, value.CurrentMaximum / 100)
+            position, duration = window["position"], window["duration"]
             if duration <= 0:
                 return None
             # Button names reflect the available operation: 播放 means paused.
@@ -191,6 +240,7 @@ class KugouBridge:
                           timeline_valid=True, timeline_source="酷狗实时进度", can_seek=not value.CurrentIsReadOnly,
                           can_repeat=bool(repeat), repeat={"单曲循环": 1, "列表循环": 2, "随机播放": 3}.get(repeat, 0),
                           repeat_label=repeat)
+            result["lyric_offset"] = window["lyric_offset"]
             if playing is not None:
                 result["playing"] = playing
             caption_after = win32gui.GetWindowText(self.window.handle)
@@ -231,7 +281,7 @@ class KugouBridge:
             minimum, maximum = interface.CurrentMinimum, interface.CurrentMaximum
             if maximum <= minimum:
                 return False
-            target = max(minimum, min(maximum, float(value) * 100))
+            target = max(minimum, min(maximum, minimum + float(value) * 100))
             # 20.1.01 accepts RangeValue.SetValue but never seeks the decoder.
             # Its real track responds to native mouse messages, even minimized.
             self._click(self.slider, self.window.handle, (target - minimum) / (maximum - minimum))

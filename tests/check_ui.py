@@ -67,6 +67,14 @@ with tempfile.TemporaryDirectory() as temp:
         assert dialog.angle.value() == 12.5
         dialog.angle.setValue(0)
         original = asdict(controller.settings)
+        dialog.translation.setChecked(False)
+        assert not controller.overlay.settings.translation
+        assert not dialog.collect_values().translation
+        dialog.auto_sync.setChecked(False)
+        assert not controller.overlay.settings.auto_sync
+        assert not dialog.collect_values().auto_sync
+        dialog.translation.setChecked(True)
+        dialog.auto_sync.setChecked(True)
         first = dialog.preview_canvas.grab().toImage()
         dialog.size.setValue(33)
         dialog.bold.setChecked(True)

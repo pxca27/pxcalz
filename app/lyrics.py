@@ -1,20 +1,32 @@
 from __future__ import annotations
 
 import difflib
+import html
 import base64
 import json
 import logging
+import re
+import tempfile
+import threading
+from collections import defaultdict
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
+from shiboken6 import isValid
 
-from .core import DATA_DIR, Lyrics, identity, normalize, parse_lrc
-from .kugou import local_lyrics
+from .core import DATA_DIR, LyricLine, LyricWord, Lyrics, identity, normalize, parse_lrc
+from .kugou import local_lyrics, decode_krc, parse_krc
+from .players import netease_track, player_kind, qq_recording_duration
+from .qqlyrics import local_qq_lyrics
+from .translations import attach_translations
+from .cache_match import find_cached_by_content
+from .songmatch import singer_matches, text_key, title_matches
 
 log = logging.getLogger(__name__)
+_cache_write_locks = defaultdict(threading.Lock)
 
 
 def get_json(url, params):
@@ -22,8 +34,27 @@ def get_json(url, params):
         "User-Agent": "FloatingLyrics/1.0 (Windows desktop lyrics)",
         "Accept": "application/json", "Referer": "https://music.163.com/",
     })
-    with urllib.request.urlopen(request, timeout=7) as response:
+    try:
+        response = urllib.request.urlopen(request, timeout=5)
+    except (urllib.error.URLError, OSError):
+        response = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5)
+    with response:
         return json.loads(response.read(4 * 1024 * 1024).decode("utf-8"))
+
+
+def parse_yrc(text):
+    lines = []
+    for raw in text.splitlines():
+        match = re.match(r"\[(\d+),(\d+)\](.*)", raw)
+        if not match:
+            continue
+        start, duration = int(match[1]) / 1000, int(match[2]) / 1000
+        words = [LyricWord(max(0, int(m[1]) / 1000 - start), int(m[2]) / 1000, m[3])
+                 for m in re.finditer(r"\((\d+),(\d+),\d+\)(.*?)(?=\(\d+,\d+,\d+\)|$)", match[3])]
+        content = "".join(w.text for w in words)
+        if content.strip():
+            lines.append(LyricLine(start, content, duration, words))
+    return sorted(lines, key=lambda line: line.time)
 
 
 class WorkerSignals(QObject):
@@ -54,17 +85,31 @@ class Worker(QRunnable):
 
     def run(self):
         try:
-            self.signals.done.emit(self.function(*self.args))
+            result = self.function(*self.args)
         except Exception as exc:
             log.exception("Background operation failed")
-            self.signals.failed.emit(str(exc))
+            self._emit("failed", str(exc))
+        else:
+            self._emit("done", result)
         finally:
-            self.signals.finished.emit()
+            self._emit("finished")
+
+    def _emit(self, name, *args):
+        try:
+            getattr(self.signals, name).emit(*args)
+        except RuntimeError:
+            # QApplication teardown may delete the signal source while an
+            # already-running network request is still completing.
+            if isValid(self.signals):
+                raise
+            Worker.active.discard(self)
+            self.signals.worker = None
 
 
 class LyricProvider:
     def __init__(self, directory: Path | None = None):
         self.directory = directory or DATA_DIR / "lyrics"
+        self._save_lock = _cache_write_locks[str(self.directory.resolve())]
 
     def cached(self, key):
         try:
@@ -73,11 +118,27 @@ class LyricProvider:
             return None
 
     def save(self, key, lyrics):
-        self.directory.mkdir(parents=True, exist_ok=True)
-        path = self.directory / f"{key}.json"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(lyrics.to_dict(), ensure_ascii=False), "utf-8")
-        temporary.replace(path)
+        temporary = None
+        try:
+            with self._save_lock:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                path = self.directory / f"{key}.json"
+                # Native-cache retry and online fetch can complete together.
+                # Never share a fixed temporary filename between those jobs.
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.directory,
+                                                 prefix=key + '.', suffix='.tmp', delete=False) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(lyrics.to_dict(), stream, ensure_ascii=False)
+                temporary.replace(path)
+            return True
+        except OSError:
+            # Successfully fetched lyrics remain usable even if the portable
+            # folder is temporarily locked or becomes unwritable.
+            log.warning('Could not persist lyric cache', exc_info=True)
+            return False
+        finally:
+            if temporary:
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def lrclib(item):
@@ -121,10 +182,11 @@ class LyricProvider:
         if candidate["source"] == "酷狗在线歌词":
             raw = get_json("https://lyrics.kugou.com/download", {
                 "ver": 1, "client": "pc", "id": candidate["id"], "accesskey": candidate["accesskey"],
-                "fmt": "lrc", "charset": "utf8",
+                "fmt": "krc", "charset": "utf8",
             })
-            text = base64.b64decode(raw.get("content", ""), validate=True).decode("utf-8-sig")
-            result = Lyrics(candidate["title"], candidate["artist"], parse_lrc(text), source="酷狗在线歌词")
+            data = base64.b64decode(raw.get("content", ""), validate=True)
+            lines = parse_krc(decode_krc(data)) if data.startswith(b"krc1") else parse_lrc(data.decode("utf-8-sig"))
+            result = Lyrics(candidate["title"], candidate["artist"], lines, source="酷狗在线歌词")
         elif candidate["source"] == "LRCLIB":
             raw = candidate["raw"]
             result = Lyrics(candidate["title"], candidate["artist"],
@@ -132,11 +194,14 @@ class LyricProvider:
                             raw.get("plainLyrics") or "", "LRCLIB", raw.get("instrumental", False))
         else:
             data = get_json("https://music.163.com/api/song/lyric", {
-                "id": candidate["id"], "lv": -1, "kv": -1, "tv": -1,
+                "id": candidate["id"], "lv": -1, "kv": -1, "tv": -1, "yv": -1,
             })
-            text = (data.get("lrc") or {}).get("lyric", "")
-            result = Lyrics(candidate["title"], candidate["artist"], parse_lrc(text),
-                            text if not parse_lrc(text) else "", candidate["source"], bool(data.get("nolyric")))
+            text = html.unescape((data.get("lrc") or {}).get("lyric", ""))
+            lines = parse_yrc(html.unescape((data.get("yrc") or {}).get("lyric", ""))) or parse_lrc(text)
+            translated = (data.get("ytlrc") or {}).get("lyric") or (data.get("tlyric") or {}).get("lyric", "")
+            lines = attach_translations(lines, parse_lrc(html.unescape(translated)))
+            result = Lyrics(candidate["title"], candidate["artist"], lines,
+                            text if not lines else "", candidate["source"], bool(data.get("nolyric")))
         if not result.lines and not result.plain and not result.instrumental:
             raise RuntimeError("这个版本没有可用歌词，请选择其他版本或导入 LRC。")
         return result
@@ -144,13 +209,21 @@ class LyricProvider:
     @staticmethod
     def score(candidate, title, artist, duration):
         title_score = difflib.SequenceMatcher(None, normalize(title), normalize(candidate["title"])).ratio()
-        artist_score = difflib.SequenceMatcher(None, normalize(artist), normalize(candidate["artist"])).ratio() if artist else 1
+        def singers(value):
+            return {normalize(part) for part in re.split(r"[/、&,，;；]+", value) if normalize(part)}
+        target_singers, candidate_singers = singers(artist), singers(candidate["artist"])
+        artist_score = len(target_singers & candidate_singers) / max(1, len(target_singers | candidate_singers)) if artist else 1
+        if artist and not artist_score:
+            artist_score = difflib.SequenceMatcher(None, normalize(artist), normalize(candidate["artist"])).ratio()
         if artist and normalize(artist) in normalize(candidate["artist"]):
             artist_score = 1
         gap = abs(candidate.get("duration", 0) - duration) if duration else 0
         return title_score * 0.64 + artist_score * 0.28 + max(0, 1 - gap / 15) * 0.08
 
     def kugou_search(self, query, duration=0):
+        # The public endpoint treats singer separators literally. A duet such
+        # as QQ's "甲 / 乙" must be searched as separate singer terms.
+        query = " ".join(re.sub(r"[/、&,，;；]+", " ", query).split())
         params = {"ver": 1, "man": "yes", "client": "pc", "keyword": query}
         if duration > 0:
             params["duration"] = round(duration * 1000)
@@ -159,7 +232,13 @@ class LyricProvider:
                      duration=item.get("duration", 0) / 1000, id=item["id"], accesskey=item["accesskey"],
                      source="酷狗在线歌词", synced=True) for item in data.get("candidates", [])[:20]]
 
-    def automatic(self, title, artist, duration, key, prefer_kugou=False):
+    def automatic(self, title, artist, duration, key, prefer_kugou=False, source=""):
+        kind = player_kind(source)
+        if kind == "qqmusic":
+            local = local_qq_lyrics(title, artist)
+            if local:
+                self.save(key, local)
+                return local
         if prefer_kugou:
             local = local_lyrics(title, artist)
             if local:
@@ -167,24 +246,54 @@ class LyricProvider:
                 return local
         cached = self.cached(key)
         if cached and (not prefer_kugou or cached.source.startswith("酷狗") or cached.source == "本地导入"):
-            return cached
+            if kind == "netease" and cached.source != "本地导入" and cached.revision != "translation-v1":
+                cached = None
+        if cached and (not prefer_kugou or cached.source.startswith("酷狗") or cached.source == "本地导入"):
+            if (kind not in ('qqmusic', 'kugou') or cached.source == "本地导入"
+                    or cached.source in ('QQ本地 QRC', '酷狗本地 KRC')):
+                return cached
+        if kind == "netease":
+            native = netease_track(title, artist)
+            if native and native.get("id"):
+                try:
+                    result = self.fetch(dict(title=title, artist=artist, id=native["id"], source="网易云公开歌词"))
+                    result.revision = "translation-v1"
+                    if result.lines or result.instrumental:
+                        self.save(key, result)
+                        return result
+                except Exception:
+                    log.debug("Native NetEase lyrics not available", exc_info=True)
+        if kind == "qqmusic":
+            full_duration = qq_recording_duration(title, artist)
+            if full_duration:
+                duration = full_duration
+        if kind in ('qqmusic', 'kugou', 'netease'):
+            native = self._lookup_cache_by_online_text(title, artist, source)
+            if native:
+                self.save(key, native)
+                return native
         try:
             candidates = self.kugou_search((artist + " " + title).strip(), duration)
             for candidate in sorted(candidates, key=lambda c: self.score(c, title, artist, duration), reverse=True)[:3]:
-                if self.score(candidate, title, artist, duration) >= .9 and (not duration or abs(candidate["duration"] - duration) <= 3):
+                if (title_matches(title, candidate['title']) and singer_matches(artist, candidate['artist'])
+                        and self.score(candidate, title, artist, duration) >= .9
+                        and (not duration or abs(candidate["duration"] - duration) <= 3)):
                     result = self.fetch(candidate)
                     if result.lines:
                         self.save(key, result)
                         return result
         except Exception:
             log.debug("KuGou lyrics not available", exc_info=True)
+        if cached and kind in ("qqmusic", "kugou"):
+            return cached
         if artist:
             try:
                 params = {"track_name": title, "artist_name": artist}
                 if duration > 0:
                     params["duration"] = round(duration)
                 raw = get_json("https://lrclib.net/api/get", params)
-                if raw.get("syncedLyrics") or raw.get("instrumental"):
+                if ((raw.get("syncedLyrics") or raw.get("instrumental")) and
+                        title_matches(title, raw.get('trackName', '')) and singer_matches(artist, raw.get('artistName', ''))):
                     lyrics = self.fetch(self.lrclib(raw))
                     self.save(key, lyrics)
                     return lyrics
@@ -193,9 +302,14 @@ class LyricProvider:
         items = self.search((title + " " + artist).strip())
         ranked = sorted(items, key=lambda item: self.score(item, title, artist, duration), reverse=True)
         plain = None
-        for candidate in ranked[:4]:
-            if self.score(candidate, title, artist, duration) < 0.76:
+        attempted = 0
+        for candidate in ranked:
+            if (self.score(candidate, title, artist, duration) < 0.76
+                    or not singer_matches(artist, candidate['artist']) or not title_matches(title, candidate['title'])):
                 continue
+            if attempted >= 4:
+                break
+            attempted += 1
             try:
                 lyrics = self.fetch(candidate)
                 if lyrics.lines or lyrics.instrumental:
@@ -207,4 +321,51 @@ class LyricProvider:
         if plain:
             self.save(key, plain)
             return plain
+        if kind in ('qqmusic', 'kugou'):
+            local = local_qq_lyrics(title, artist) if kind == 'qqmusic' else local_lyrics(title, artist)
+            if local:
+                self.save(key, local)
+                return local
         raise RuntimeError("没有找到匹配的同步歌词。可在设置中手动搜索或导入 LRC。")
+
+    def _lookup_cache_by_online_text(self, title, artist, source):
+        """Online words identify a cache; only that cache supplies its clock."""
+        base_title = re.sub(r'\([^)]*\)|（[^）]*）|【[^】]*】|\[[^]]*\]', '', title).strip()
+        queries = list(dict.fromkeys(((artist + ' ' + title).strip(), (artist + ' ' + base_title).strip())))
+        references = []
+        for query in queries:
+            try:
+                references.extend(self.kugou_search(query))
+            except Exception:
+                log.debug('Content reference search unavailable', exc_info=True)
+        seen = set()
+        for phase in range(2):
+            references.sort(key=lambda item: self.score(item, title, artist, 0), reverse=True)
+            attempted = {}
+            for candidate in references:
+                identifier = candidate['source'], candidate.get('id', str(candidate.get('raw', {}).get('id', '')))
+                if identifier in seen:
+                    continue
+                seen.add(identifier)
+                candidate_base = re.sub(r'\([^)]*\)|（[^）]*）|【[^】]*】', '', candidate['title']).strip()
+                if text_key(candidate_base) != text_key(base_title) or not singer_matches(artist, candidate['artist']):
+                    continue
+                provider = candidate['source']
+                if attempted.get(provider, 0) >= 4:
+                    continue
+                attempted[provider] = attempted.get(provider, 0) + 1
+                try:
+                    # Fetch complete words; no fixed intro sample is assumed.
+                    reference = self.fetch(candidate)
+                    local = find_cached_by_content(reference, title, artist, source, self.directory)
+                    if local:
+                        return local
+                except Exception:
+                    log.debug('Content cache lookup unavailable', exc_info=True)
+            if phase == 0:
+                for query in queries:
+                    try:
+                        references.extend(self.search(query))
+                    except Exception:
+                        log.debug('Additional lyric reference source unavailable', exc_info=True)
+        return None

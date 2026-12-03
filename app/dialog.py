@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
 from .core import DATA_DIR, Settings, format_time
 from .lyrics import Worker
 from .fonts import BUILTIN_FAMILIES
+from .players import player_name
 from .preview_widget import LyricPreview
 from .widgets import DotSlider, ChoiceBox as QComboBox, FontChoiceBox as QFontComboBox
 
@@ -367,6 +368,9 @@ class SettingsDialog(QDialog):
         self.simplified = QCheckBox("自动将繁体歌词转为简体")
         self.simplified.setChecked(self.settings.simplified)
         form.addRow("歌词文字", self.simplified)
+        self.translation = QCheckBox("显示歌词翻译")
+        self.translation.setChecked(self.settings.translation)
+        form.addRow("歌词翻译", self.translation)
         self.x_position = QSpinBox()
         self.y_position = QSpinBox()
         for spin in (self.x_position, self.y_position):
@@ -419,7 +423,7 @@ class SettingsDialog(QDialog):
         self.results = QListWidget()
         self.results.itemDoubleClicked.connect(lambda item: self.use_selection())
         layout.addWidget(self.results, 1)
-        self.search_status = QLabel("自动同步酷狗，优先使用酷狗本地 KRC 与在线歌词；不录制系统音频。")
+        self.search_status = QLabel("支持酷狗、QQ音乐和网易云音乐，跟随当前播放歌曲；支持逐字歌词，不录制音频。")
         self.search_status.setWordWrap(True)
         self.search_status.setStyleSheet("color:#718094;")
         layout.addWidget(self.search_status)
@@ -439,6 +443,10 @@ class SettingsDialog(QDialog):
         self.offset.setSuffix(" 秒")
         self.offset.setValue(self.settings.offset)
         form.addRow("同步时间微调", self.percent_control(self.offset))
+        self.auto_sync = QCheckBox("自动校准歌词同步")
+        self.auto_sync.setChecked(self.settings.auto_sync)
+        self.auto_sync.setToolTip("自动补偿播放器进度采样与传递延迟；暂停、切歌和拖动后重新校准。歌词版本的固有时间差仍需原始歌词或手动微调。")
+        form.addRow("自动同步", self.auto_sync)
         layout.addLayout(form)
         self.paragraph(layout, "正数：歌词提前；负数：歌词延后。带时间轴的歌词自动跟随播放器进度；纯文本歌词可滚轮浏览。播放器不提供歌名或进度时，导入后使用手动计时，需要从歌曲开头对齐。")
         self.tabs.addTab(tab, "歌曲与歌词")
@@ -655,6 +663,8 @@ class SettingsDialog(QDialog):
             shortcut=self.shortcut.keySequence().toString(QKeySequence.SequenceFormat.PortableText),
             locked=self.locked.isChecked(), offset=self.offset.value(), rtss=self.rtss.isChecked(), rtss_lines=self.rtss_lines.value())
         values.simplified = self.simplified.isChecked()
+        values.translation = self.translation.isChecked()
+        values.auto_sync = self.auto_sync.isChecked()
         values.x = self.x_position.value()
         values.y = self.y_position.value()
         values.height = self.area_height.value()
@@ -671,7 +681,7 @@ class SettingsDialog(QDialog):
             spin.valueChanged.connect(self.preview)
         self.font.currentFontChanged.connect(self.preview)
         self.alignment.currentIndexChanged.connect(self.preview)
-        for check in (self.bold, self.locked, self.rtss, self.simplified):
+        for check in (self.bold, self.locked, self.rtss, self.simplified, self.translation, self.auto_sync):
             check.toggled.connect(self.preview)
 
     def preview(self, *args):
@@ -727,6 +737,8 @@ class SettingsDialog(QDialog):
         self.rtss_lines.setValue(settings.rtss_lines)
         self.locked.setChecked(settings.locked)
         self.simplified.setChecked(settings.simplified)
+        self.translation.setChecked(settings.translation)
+        self.auto_sync.setChecked(settings.auto_sync)
         self.shortcut.setKeySequence(QKeySequence(settings.shortcut))
         self.offset.setValue(settings.offset)
         self.update_sources(snapshot.get("sources", []))
@@ -744,7 +756,7 @@ class SettingsDialog(QDialog):
         self.sources.clear()
         self.sources.addItem("自动选择正在播放的播放器", "")
         for source in sources:
-            self.sources.addItem(source, source)
+            self.sources.addItem(player_name(source), source)
         index = self.sources.findData(selected)
         self.sources.setCurrentIndex(max(0, index))
         self.sources.blockSignals(False)

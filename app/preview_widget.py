@@ -11,7 +11,7 @@ from .core import Settings
 from .overlay import Overlay
 from .text_transform import lyric_transform
 from .chinese import simplified
-from .lyric_layout import wrap_lyric, block_flow, scroll_anchor, paint_block
+from .lyric_layout import wrap_lyric, block_flow, scroll_anchor, paint_block, index_at_anchor
 
 DEMO_LINES = ["风经过城市的路口", "把晚霞轻轻留在身后", "让音乐陪着我向前走", "这一刻自由不需要理由", "沿着心跳穿过漫长黑夜", "总有星光落在你左右", "把故事唱给明天听", "让每段旅程都有回声"]
 
@@ -153,14 +153,20 @@ class LyricPreview(QWidget):
             scroll = index - 1 + eased
         if self.use_current and self.source and self.source.lyrics.lines:
             lines = [line.text for line in self.source.lyrics.lines]
-            index = max(0, self.source.lyrics.index_at(self.source.position_seconds() + self.settings.offset))
+            index = max(0, self.source._index)
             scroll = max(0, self.source._scroll)
         texts = [simplified(text) if self.settings.simplified else text for text in lines]
-        blocks = [wrap_lyric(text, font, (self.settings.width - 38) / 1.08) for text in texts]
+        translations = [""] * len(texts)
+        if self.use_current and self.source and self.source.lyrics.lines and self.settings.translation:
+            translations = [simplified(line.translation) if self.settings.simplified else line.translation for line in self.source.lyrics.lines]
+        blocks = [wrap_lyric(text, font, (self.settings.width - 38) / 1.08, translations[index]) for index, text in enumerate(texts)]
         max_height = max(1, min(body_height, (self.height() - 60) / scale))
         gap = max(font.pixelSize() * .18, line_height - metrics.height() * 1.08)
         centers, sizes = block_flow(blocks, gap, max_height)
-        anchor = scroll_anchor(centers, scroll)
+        intro_target = self.source._intro_target if self.use_current and self.source and self.source._intro_active else None
+        anchor = scroll_anchor(centers, scroll, intro_target)
+        if intro_target:
+            scroll = index_at_anchor(centers,anchor)
         transform = lyric_transform(self.settings.width, body_top, body_height,
             self.settings.perspective, self.settings.angle, self.settings.vertical_perspective)
         local_center = QPointF(self.settings.width / 2, body_top + body_height / 2)
@@ -183,8 +189,8 @@ class LyricPreview(QWidget):
             if i == index and self.use_current and self.source and self.source.lyrics.lines:
                 line = self.source.lyrics.lines[i]
                 end = next((other.time for other in self.source.lyrics.lines[i + 1:] if other.time > line.time),
-                           self.source.snapshot.get("duration") or line.time + 5)
-                highlight = line.sung_characters(self.source.position_seconds() + self.settings.offset, end)
+                           max(line.time + 5, self.source.snapshot.get("duration", 0) + self.source.snapshot.get("lyric_offset", 0)))
+                highlight = line.sung_characters(self.source.lyric_seconds() + self.settings.offset, end)
             paint_block(self, painter, block, font, self.settings.width,
                 local_center.y() + centers[i] - anchor, emphasis,
                 self.settings.color if i < index else self.settings.normal_color,

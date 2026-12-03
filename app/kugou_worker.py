@@ -7,11 +7,16 @@ import time
 log = logging.getLogger(__name__)
 
 
-def bridge_worker(commands, results):
+def bridge_worker(commands, results, source="kugou"):
     import sys
     import gc
     import os
     import threading
+    from .core import DATA_DIR
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=DATA_DIR / ("media-" + source + ".log"),
+                        level=logging.WARNING, encoding="utf-8",
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     sys.coinit_flags = 0
     # COM cycles must be collected by their owning thread, never the Queue
     # feeder thread. The main UI process never imports these COM interfaces.
@@ -26,7 +31,11 @@ def bridge_worker(commands, results):
     import comtypes
     from .kugou import KugouBridge
     from .audio import AudioPeak
-    bridge = KugouBridge()
+    if source == "kugou":
+        bridge = KugouBridge()
+    else:
+        from .desktop_player import DesktopPlayerBridge
+        bridge = DesktopPlayerBridge(source)
     audio = AudioPeak()
     collect_at = time.monotonic() + 2
     def publish(kind, value):
@@ -55,6 +64,7 @@ def bridge_worker(commands, results):
                     result = bridge.command(action, value)
                     publish("command", (action, result))
                 except Exception:
+                    log.warning('%s command %s failed', source, action, exc_info=True)
                     publish("command", (action, False))
             except queue.Empty:
                 pass
@@ -73,7 +83,8 @@ def bridge_worker(commands, results):
 
 
 class KugouClient:
-    def __init__(self):
+    def __init__(self, source="kugou"):
+        self.source = source
         self.process = None
         self.commands = None
         self.results = None
@@ -86,7 +97,7 @@ class KugouClient:
     def _start(self):
         context = multiprocessing.get_context("spawn")
         self.commands, self.results = context.Queue(16), context.Queue(32)
-        self.process = context.Process(target=bridge_worker, args=(self.commands, self.results), daemon=True)
+        self.process = context.Process(target=bridge_worker, args=(self.commands, self.results, self.source), daemon=True)
         self.process.start()
         self.started = time.monotonic()
         self.last_received = self.started

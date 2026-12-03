@@ -1,6 +1,7 @@
 """Rendering and pointer regressions for the floating lyrics transport."""
 from pathlib import Path
 import math
+import time
 from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, QPointF, Qt
@@ -77,6 +78,25 @@ def main():
     overlay._advance_scroll(20, 11)
     assert overlay._scroll == 20
 
+    # Intro metadata follows a separate visual schedule and reaches the first
+    # sung line at its cue; later lines keep the existing 0.48-second animation.
+    original_lyrics = overlay.lyrics
+    original_snapshot = dict(overlay.snapshot)
+    overlay.set_lyrics(Lyrics('歌曲','歌手',[LyricLine(0,'歌曲 - 歌手'),LyricLine(.1,'编曲：甲'),
+                      LyricLine(20,'第一句演唱'),LyricLine(24,'第二句演唱')]))
+    overlay.snapshot.update(position=20,playing=False)
+    overlay.tick()
+    assert overlay._index == 2 and overlay._scroll == 2
+    overlay.snapshot.update(position=20.1)
+    overlay.tick()
+    assert overlay._scroll == 2
+    overlay._advance_scroll(3,30)
+    overlay._advance_scroll(3,30.24)
+    assert abs(overlay._scroll-2.5)<.001
+    overlay.set_lyrics(original_lyrics)
+    overlay.snapshot = original_snapshot
+    overlay.hovered = True
+
     # Active text paints the sung prefix, leaving the remaining glyphs white.
     image = QImage(240, 70, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(Qt.GlobalColor.transparent)
@@ -122,6 +142,13 @@ def main():
     assert not seek_events
     QTest.mouseRelease(overlay, Qt.MouseButton.LeftButton, pos=end)
     assert len(seek_events) == 1 and abs(seek_events[0] - 120) < 1
+    # A delayed player reply must not flash the old pre-seek position.
+    held = overlay.position_seconds()
+    assert abs(held - seek_events[0]) < .2
+    overlay.snapshot.update(position=15, at=time.monotonic())
+    assert abs(overlay.position_seconds() - held) < .2
+    overlay.snapshot.update(position=seek_events[0], at=time.monotonic())
+    assert abs(overlay.position_seconds() - held) < .2
     overlay.snapshot.update(can_volume=True, volume=68)
     overlay.grab()
     volumes = []
