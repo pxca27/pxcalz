@@ -14,6 +14,8 @@ user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 
 
 def click_through(hwnd: int, enabled: bool):
@@ -26,6 +28,14 @@ def click_through(hwnd: int, enabled: bool):
 def raise_overlay(hwnd: int):
     # SWP_NOACTIVATE: keep keyboard focus in the game.
     user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+
+def reveal_settings(hwnd: int):
+    # Qt's visible flag can remain true after the native window was hidden.
+    # Restore the actual HWND on every explicit request, including tray clicks.
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+    user32.SetForegroundWindow(hwnd)
 
 
 def shortcut_parts(text):

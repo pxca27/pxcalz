@@ -182,6 +182,7 @@ class Overlay(QWidget):
         self._scroll_target = -1
         self._scroll_started = 0
         self._last_raise = 0
+        self.allow_raise = lambda: True
         self._last_progress = 0
         self._plain_index = 0
         self._notice = ""
@@ -335,7 +336,7 @@ class Overlay(QWidget):
         for action in ("previous", "toggle", "next", "repeat", "volume", "lock", "settings", "hide", "seek"):
             target = float(action == self._hover_control and self._control_enabled(action))
             self._feedback[action] = self._feedback.get(action, 0) + (target - self._feedback.get(action, 0)) * (1 - math.exp(-dt * 20))
-        if now - self._last_raise > 2:
+        if now - self._last_raise > 2 and self.allow_raise():
             raise_overlay(int(self.winId()))
             self._last_raise = now
         position = self.position_seconds() + self.settings.offset

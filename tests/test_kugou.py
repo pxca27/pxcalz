@@ -6,11 +6,40 @@ from unittest.mock import patch
 import zlib
 
 from app.chinese import simplified
-from app.kugou import KRC_KEY, decode_krc, parse_krc
+from app.kugou import KRC_KEY, decode_krc, parse_krc, local_lyrics
 from app.lyrics import LyricProvider
 
 
 class KugouLyricsTests(unittest.TestCase):
+    def test_translated_display_title_does_not_require_identical_krc_title(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            title, artist = "บักคนซั่ว (坏家伙)", "ทิดแอม"
+            content = "[ti:บักคนซั่ว]\n[ar:ทิดแอม]\n[12000,2000]<0,2000,0>บักคนซั่ว"
+            raw = zlib.compress(content.encode("utf-8"))
+            encoded = b"krc1" + bytes(byte ^ KRC_KEY[i % 16] for i, byte in enumerate(raw))
+            (directory / f"{artist} - {title}-{'a' * 32}-123-00000000.krc").write_bytes(encoded)
+            with patch("app.kugou.lyric_directories", return_value=[directory]):
+                result = local_lyrics(title, artist)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.lines[0].time, 12)
+                self.assertIsNone(local_lyrics("บักคนซั่ว (现场版)", artist))
+
+    def test_title_only_cache_matches_embedded_artist_and_exact_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            title = "念张师 (怀念张雪峰老师)"
+            text = f"[ti:{title}]\n[ar:luna]\n[15128,1000]<0,1000,0>你站在讲台上"
+            raw = zlib.compress(text.encode("utf-8"))
+            encoded = b"krc1" + bytes(byte ^ KRC_KEY[i % 16] for i, byte in enumerate(raw))
+            (directory / (title + "-" + "a" * 32 + "-123-00000000.krc")).write_bytes(encoded)
+            with patch("app.kugou.lyric_directories", return_value=[directory]):
+                matched = local_lyrics(title, "luna")
+                self.assertIsNotNone(matched)
+                self.assertEqual(matched.lines[0].time, 15.128)
+                self.assertIsNone(local_lyrics(title, "另一位歌手"))
+                self.assertIsNone(local_lyrics("念张师 (现场版)", "luna"))
+
     def test_native_krc_timebase_and_words(self):
         text = "[offset:-50]\n[10600,3000]<0,1000,0>一個人<1000,2000,0>眺望碧海和藍天"
         compressed = zlib.compress(text.encode("utf-8"))

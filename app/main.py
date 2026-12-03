@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import time
 
-from PySide6.QtCore import QThreadPool, QTimer
+from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtGui import QAction, QCursor
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
@@ -19,7 +19,7 @@ from .dialog import SettingsDialog
 from .lyrics import LyricProvider, Worker
 from .kugou import local_lyrics
 from .media import MediaMonitor
-from .native import GlobalHotkey, click_through
+from .native import GlobalHotkey, click_through, reveal_settings
 from .overlay import Overlay, icon
 from .rtss import RtssOutput
 from .fonts import load_fonts
@@ -45,6 +45,8 @@ class Controller:
         self.overlay.seek_requested.connect(self.seek)
         self.overlay.volume_requested.connect(lambda volume: self.monitor.command("volume", volume))
         self.dialog = SettingsDialog(self.settings, self.provider, self.pool)
+        self.dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.overlay.allow_raise = lambda: not self.dialog.isVisible()
         self.dialog.preview_canvas.source = self.overlay
         self.dialog.setWindowIcon(icon("app", size=64))
         self.dialog.apply_requested.connect(self.apply_settings)
@@ -255,6 +257,7 @@ class Controller:
             self.monitor.command("seek", seconds)
 
     def open_settings(self, tab=None):
+        log.info("Opening settings (visible=%s, minimized=%s)", self.dialog.isVisible(), self.dialog.isMinimized())
         self.dialog.refresh(self.settings, self.overlay.snapshot)
         screen = self.dialog.screen() or self.application.primaryScreen()
         area = screen.availableGeometry()
@@ -264,9 +267,13 @@ class Controller:
                              area.y() + max(0, (area.height() - self.dialog.height()) // 2))
         if tab is not None:
             self.dialog.tabs.setCurrentIndex(tab)
-        self.dialog.show()
+        # show() preserves Qt's minimized window state: a successful button
+        # click used to leave the settings window invisible in the taskbar.
+        self.dialog.showNormal()
         self.dialog.raise_()
         self.dialog.activateWindow()
+        reveal_settings(int(self.dialog.winId()))
+        log.info("Settings shown (visible=%s, minimized=%s)", self.dialog.isVisible(), self.dialog.isMinimized())
 
     def tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
@@ -455,6 +462,9 @@ def main():
     faulthandler.enable(file=_fault_stream, all_threads=True)
     handler = RotatingFileHandler(DATA_DIR / "app.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     logging.basicConfig(handlers=[handler], level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    def log_ui_exception(exc_type, exc_value, traceback):
+        log.error("Unhandled UI callback error", exc_info=(exc_type, exc_value, traceback))
+    sys.excepthook = log_ui_exception
     log.info("Starting desktop application")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")

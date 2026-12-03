@@ -73,13 +73,26 @@ def local_lyrics(title, artist):
             filename = re.sub(r"-[0-9a-fA-F]{32}-.*$", "", path.stem)
             parts = filename.split(" - ", 1)
             file_artist, file_title = parts if len(parts) == 2 else ("", filename)
-            if normalize(file_title) == target and (not singer or singer in normalize(file_artist)):
+            # Some KuGou caches omit the artist entirely. Keep the full title
+            # (including version text) exact, then verify the KRC metadata.
+            if normalize(file_title) == target and (not file_artist or not singer or singer in normalize(file_artist)):
                 candidates.append(path)
     for path in sorted(candidates, key=lambda item: item.stat().st_mtime, reverse=True):
         try:
             if path.stat().st_size > 4 * 1024 * 1024:
                 continue
-            lines = parse_krc(decode_krc(path.read_bytes()))
+            content = decode_krc(path.read_bytes())
+            native_artist = re.search(r"\[ar:([^\]\r\n]*)\]", content, re.I)
+            # The exact cache filename already includes the displayed version
+            # or translated subtitle. KRC's [ti:] often omits those additions.
+            if singer and native_artist and native_artist[1].strip() and singer not in normalize(native_artist[1]):
+                continue
+            # A title-only filename needs an artist inside the file to avoid
+            # selecting a different singer's recording with the same title.
+            filename = re.sub(r"-[0-9a-fA-F]{32}-.*$", "", path.stem)
+            if " - " not in filename and singer and (not native_artist or not native_artist[1].strip()):
+                continue
+            lines = parse_krc(content)
             if lines:
                 return Lyrics(title, artist, lines, source="酷狗本地 KRC")
         except (OSError, ValueError, zlib.error, UnicodeError):

@@ -35,6 +35,26 @@ with tempfile.TemporaryDirectory() as temp:
         controller.open_settings()
         app.processEvents()
         dialog = controller.dialog
+        # A delivered settings action must restore an already-minimized dialog.
+        dialog.showMinimized()
+        app.processEvents()
+        assert dialog.isMinimized()
+        controller.action("settings")
+        app.processEvents()
+        assert dialog.isVisible() and not dialog.isMinimized()
+        assert not controller.overlay.allow_raise(), "The overlay must not cover the settings dialog"
+        # Native visibility can differ from Qt's cached visible state. A
+        # delivered settings action must restore that actual HWND as well.
+        hwnd = int(dialog.winId())
+        ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), 0)
+        controller.action("settings")
+        app.processEvents()
+        assert ctypes.windll.user32.IsWindowVisible(ctypes.c_void_p(hwnd))
+        dialog.close_preview()
+        assert controller.overlay.allow_raise()
+        controller.action("settings")
+        app.processEvents()
+        assert dialog.isVisible() and not dialog.isMinimized()
         for spin in dialog.findChildren(QAbstractSpinBox):
             assert spin in dialog._sliders and spin.isHidden(), "Every numeric parameter must use slider/buttons without an editable field"
         assert len(dialog._sliders) == 13
