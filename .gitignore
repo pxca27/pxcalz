@@ -1,0 +1,15 @@
+__pycache__/
+build/
+*.spec
+.venv/
+dist/
+发布包/
+用户配置/
+*.log
+*.zip
+portable.flag
+assets/fonts/**/*.ttf
+assets/fonts/**/*.otf
+assets/fonts/ShouJinTi/
+assets/fonts/字体来源.json
+.vscode/
