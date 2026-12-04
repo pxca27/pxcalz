@@ -32,7 +32,7 @@ def main():
     online = json.loads((root / 'build/online-cache-regression.json').read_text('utf-8'))
     text += ['\n## 联网歌词回查缓存', '将本机原生缓存复制到临时目录并改成无关文件名，实际联网取得歌词内容，再检查是否恢复本地原始时间轴。', '| 歌曲 | 结果 |', '| --- | --- |']
     text += [f"| {row['title']} | {'通过，恢复原生缓存时间戳' if row['passed'] else row.get('error','失败')} |" for row in online]
-    text += ['\n## 其他验证', '- 101 项单元测试通过，覆盖片段匹配、同名错误歌手、录音版本歧义、QRC/YRC、翻译、试听时间轴、前奏调度、重复短句的独立演唱时间、并发缓存保存、退出后迟到任务、原生消息排队、最小化坐标、旧歌曲/试听范围拒绝、暂停状态、不重复补发 seek、刷新率档位 / 旧配置兼容，以及进程发现、无 SMTC 连接控制和未选歌曲时的连接状态。',
+    text += ['\n## 其他验证', '- 116 项单元测试通过，覆盖片段匹配、同名错误歌手、录音版本歧义、QRC/YRC、翻译、试听时间轴、前奏调度、重复短句的独立演唱时间、并发缓存保存、退出后迟到任务、原生消息排队、最小化坐标、旧歌曲/试听范围拒绝、暂停状态、不重复补发 seek、刷新率档位 / 旧配置兼容，以及进程发现、无 SMTC 连接控制和未选歌曲时的连接状态。',
              '- Qt 设置、双语布局、翻译开关、进度旧快照回闪、长歌词布局检查通过。',
              '- 媒体进程故障恢复、跨线程回收和退出清理检查通过。',
              '- 便携程序验证了原生歌词与控制状态，发布包不包含语音识别模块或模型。',
@@ -134,6 +134,36 @@ def main():
         for row in data['rows']:
             text.append(f"- {'手动下一首' if row['mode']=='next' else '到结尾自动下一首'}《{row['title']}》：新曲元数据到达后 {row['lyric_seconds']:.3f} 秒取得 {row['lines']} 行 {row['source']}，查找状态正常释放。")
         text.append('原曲、进度和播放状态已恢复。本轮实际运行仅酷狗；QQ / 网易云的共同调度使用模拟失败/恢复验证，没有重跑三家各 10 首，也没有声学逐字延迟测量。')
+    text += ['\n## 后续：跨电脑连接、自动诊断与通用脚本（1.2.0）',
+             '用户视频确认网易云 3.1.19 的浮光状态栏显示等待实时进度：文字获取成功，但控制/时间轴通道未建立。新版将开发机外置启动参数修复移入便携版，增加本机进程版本/权限识别、连接诊断、兼容启动、报告导出及辅助连接自动恢复。',
+             '15 项连接专项单元测试覆盖有效系统时间轴不被空控件树覆盖、SMTC 拖进度降级、未知媒体来源选择、进程/安装路径发现、权限差异、启动参数、关闭回托盘不强杀、进程身份变化、进度停滞与暂停区别、自动重连退避、媒体键输入结构及仅由用户操作触发。116 项单元测试通过。',
+             'Qt 页面检查覆盖三家连接/诊断/修复入口、报告导出、外部 SMTC 来源和媒体键 JSON 模板。设置/原布局/歌词控制栏集成继续通过。媒体键通过 SendInput 参数与事件序列检查，未在对方电脑验证实际接收对象。',
+             '自动脚本实际检测本机三家及其版本、媒体会话、进度与控制；下列为实际读取，不包括主动重启播放器。']
+    for filename,label in [('portable-connection-real.json','自动选择'),('portable-netease.json','网易云指定来源'),('portable-qqmusic.json','QQ 指定来源'),('portable-media-keys.json','通用媒体键')]:
+        path=root/'build'/filename
+        if path.exists():
+            data=json.loads(path.read_text('utf-8'))
+            text.append(f"- {label}：来源 {data.get('source','')}，有效时间轴 {data.get('timeline_valid',False)}，歌词 {data.get('lyric_lines',0)} 行，来源 {data.get('lyric_source','无')}。")
+    text += ['没有系统媒体接口的未知播放器只能降级为媒体键控制，不能保证歌词同步。原生接口仍需相应适配器；未使用猜测的进度作为成功结果。',
+             '网易云 3.1.19 尚未在开发机实际安装/验证；本机网易云为 3.1.44，修复流程和模拟故障检查不能代替对方电脑实测。没有重跑三家各 10 首，也未测声学逐字延迟。']
+    text += ['\n## 后续：播放中托盘拖动及 QQ 试听同步（1.2.1）',
+             '本次按用户最新要求仅修复和验证播放中的托盘定位，不新增暂停时定位兼容。WM_CLOSE 隐藏状态由实际窗口可见性确认，不以最小化代替。每次测试先确认实际位置发生跳转，再持续回读至少 6 秒，拒绝只接受命令但未移动、自然播放经过目标、旧歌词/进度回跳等假阳性。',
+             'QQ 使用自身单实例入口唤醒现有客户端，只投递一次原生定位，恢复窗口样式、隐藏和前台窗口；未使用物理鼠标移动、重复补发定位或强制重启播放器。等待期间进度条保持选中位置，收到实际进度后交还真实时钟。',
+             'QQ 试听元数据使用备用查询和持久缓存、短间隔重试；托盘冻结的原生时间标签不再覆盖系统实时进度。诊断版本/权限查询移至后台，单个媒体会话空值或异常隔离处理。127 项单元测试通过；界面专项另见本轮日志。']
+    for filename,label in [('qq-tray-playing-final.json','QQ 音乐'),('kugou-tray-playing-final.json','酷狗音乐'),('netease-tray-playing-final.json','网易云音乐')]:
+        path=root/'build'/filename
+        if path.exists():
+            rows=json.loads(path.read_text('utf-8'))
+            text.append(f"- {label}：{sum(bool(row.get('passed') and row.get('restore_ok',True)) for row in rows)}/{len(rows)} 组通过。")
+            for row in rows:
+                if 'seek_response_seconds' in row:
+                    text.append(f"  曲目《{row.get('title','')}》，目标 {row.get('target',0):.3f} 秒，观察 {row.get('observe_seconds',0):g} 秒，实际定位回读 {row.get('seek_response_seconds')} 秒，定位后的最大播放漂移 {row.get('max_playback_drift')} 秒，恢复结果 {row.get('restore_ok')}。")
+    path=root/'build/qq-alignment-121.json'
+    if path.exists():
+        data=json.loads(path.read_text('utf-8'))
+        text.append(f"当前 QQ 试听《{data['title']}》：本地 QRC {data['lines']} 行，明确片段起点 {data['origin']:.3f} 秒；播放中独立读取 SMTC 时间，与歌词时钟比较，最大时钟差 {data['max_clock_error']:.3f} 秒。该数值是软件时间轴差，不是声学逐字延迟。")
+    text.append('8 项 Qt 界面专项通过：设置/实时预览、原状态栏与音量控制、翻译同色滚动、空间角度/编辑数值、重复短句单一变色边界、高清文字、多刷新率及连接诊断界面。托盘定位等待 3 秒时不闪回旧进度、真实位置到达后交还时钟、失败超过 5 秒显示真实位置均有界面回归检查。')
+    text.append('本轮各家检查当前一首的两次播放中拖动，未重跑三家各 10 首；不是声学逐字延迟测量。QQ 托盘唤醒定位有约 2～4 秒等待，不宣称即时完成，也不宣称所有电脑或播放器版本都已验证。早期失败记录仍保留在开发日志，不作为通过证据。')
     content = '\n\n'.join(text[:5]) + '\n' + '\n'.join(text[5:]) + '\n'
     content = re.sub(r'(?m)^(## .+)\n(?=[|\-])', r'\1\n\n', content)
     (root / '测试记录.md').write_text(content, 'utf-8')

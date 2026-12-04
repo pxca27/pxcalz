@@ -22,6 +22,8 @@ from .preview_widget import LyricPreview
 from .frame_clock import FRAME_RATES
 from .build_info import VERSION
 from .updates import REPO_URL
+from .netease_connection import connection_message, running_client, restart_accessible, launch_accessible
+from .connection_widget import ConnectionPanel
 from .widgets import DotSlider, ChoiceBox as QComboBox, FontChoiceBox as QFontComboBox
 
 STYLE = """
@@ -105,6 +107,7 @@ class SettingsDialog(QDialog):
     preview_finished = Signal()
     update_requested = Signal()
     auto_update_changed = Signal(bool)
+    reconnect_requested = Signal(str)
 
     def __init__(self, settings, provider, pool, parent=None):
         super().__init__(parent)
@@ -144,6 +147,11 @@ class SettingsDialog(QDialog):
         self._game()
         self._profiles()
         self._about()
+        self.connections=ConnectionPanel(self.pool,self.repair_netease)
+        self.connections.reconnect_requested.connect(self.reconnect_requested)
+        self.connections.source_requested.connect(self._select_connection_source)
+        self.tabs.addTab(self.connections,'连接诊断')
+        self.tabs.setStyleSheet('QTabBar::tab {padding:10px 6px;margin:0 1px 8px 0;}')
         self.message = QLabel("")
         self.message.setWordWrap(True)
         self.message.setStyleSheet("color:#137C69;min-height:20px;")
@@ -507,6 +515,14 @@ class SettingsDialog(QDialog):
         self.sources.currentIndexChanged.connect(lambda: self.source_selected.emit(self.sources.currentData() or ""))
         source_row.addWidget(self.sources, 1)
         layout.addLayout(source_row)
+        self.connection_status=QLabel('')
+        self.connection_status.setWordWrap(True)
+        self.connection_status.setStyleSheet('color:#A66A26;')
+        layout.addWidget(self.connection_status)
+        self.repair_netease_button=QPushButton('修复网易云连接')
+        self.repair_netease_button.clicked.connect(self.repair_netease)
+        self.repair_netease_button.setToolTip('以兼容模式启动网易云，开放歌词同步需要的进度和播放控件。')
+        layout.addWidget(self.repair_netease_button)
         row = QHBoxLayout()
         self.query = QLineEdit()
         self.query.setPlaceholderText("输入歌名和歌手，匹配其他歌词版本")
@@ -546,6 +562,58 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
         self.paragraph(layout, "正数：歌词提前；负数：歌词延后。带时间轴的歌词自动跟随播放器进度；纯文本歌词可滚轮浏览。播放器不提供歌名或进度时，导入后使用手动计时，需要从歌曲开头对齐。")
         self.tabs.addTab(tab, "歌曲与歌词")
+
+    def update_connection(self,snapshot):
+        self.connection_status.setText(connection_message(snapshot))
+        if hasattr(self,'connections'):
+            self.connections.set_snapshot(snapshot)
+
+    def _select_connection_source(self,source):
+        index=self.sources.findData(source)
+        if index<0:
+            self.sources.addItem('系统媒体键（通用）' if source=='system-media-keys' else source,source)
+            index=self.sources.count()-1
+        with QSignalBlocker(self.sources):
+            self.sources.setCurrentIndex(index)
+        self.source_selected.emit(source)
+
+    def repair_netease(self):
+        try:
+            client=running_client()
+            state=DATA_DIR/'netease-connection.json'
+            executable=client['exe'] if client else ''
+            if not executable:
+                try:
+                    executable=json.loads(state.read_text('utf-8')).get('executable','')
+                except (OSError,ValueError,TypeError):
+                    pass
+            if not executable or not Path(executable).is_file():
+                executable,_=QFileDialog.getOpenFileName(self,'选择网易云 cloudmusic.exe','','网易云程序 (cloudmusic.exe)')
+            if not executable:
+                return
+            if Path(executable).name.lower()!='cloudmusic.exe':
+                raise ValueError('请选择网易云安装目录中的 cloudmusic.exe。')
+            if client and QMessageBox.question(self,'修复网易云连接',
+                    '需要退出并以兼容模式重新打开网易云，当前播放会中断。\n'
+                    '如果关闭后仍在托盘，请从网易云托盘菜单选择“退出”，再点击修复。\n是否继续？',
+                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+                return
+            DATA_DIR.mkdir(parents=True,exist_ok=True)
+            state.write_text(json.dumps(dict(executable=executable),ensure_ascii=False),'utf-8')
+            self.repair_netease_button.setEnabled(False)
+            self.connection_status.setText('正在修复网易云连接…')
+            worker=Worker(restart_accessible,client) if client else Worker(launch_accessible,executable)
+            worker.signals.done.connect(lambda _:self._repair_finished('已用兼容模式启动网易云。播放一首歌曲后检查进度；下次也可用此按钮启动。'))
+            worker.signals.failed.connect(self._repair_finished)
+            self.pool.start(worker)
+        except (OSError,ValueError,RuntimeError) as exc:
+            self._repair_finished(str(exc))
+
+    def _repair_finished(self,message):
+        self.repair_netease_button.setEnabled(True)
+        self.connection_status.setText(message)
+        self.message.setText(message)
 
     def _game(self):
         tab = QWidget()
@@ -847,6 +915,7 @@ class SettingsDialog(QDialog):
         self.shortcut.setKeySequence(QKeySequence(settings.shortcut))
         self.offset.setValue(settings.offset)
         self.update_sources(snapshot.get("sources", []))
+        self.update_connection(snapshot)
         if not self.query.text() and snapshot.get("title"):
             self.query.setText((snapshot["title"] + " " + snapshot.get("artist", "")).strip())
         self._updating = False

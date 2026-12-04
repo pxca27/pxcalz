@@ -73,6 +73,7 @@ class Controller:
         self.dialog.preview_requested.connect(self.preview_settings)
         self.dialog.preview_finished.connect(self.cancel_preview)
         self.dialog.source_selected.connect(lambda source: self.monitor.command("source", source))
+        self.dialog.reconnect_requested.connect(lambda source:self.monitor.command('reconnect',source))
         self.dialog.update_requested.connect(lambda:self.check_for_updates(manual=True))
         self.dialog.auto_update_changed.connect(self.set_auto_update)
         self.hotkey = GlobalHotkey(application)
@@ -387,6 +388,8 @@ class Controller:
         if self._quitting:
             return
         self.dialog.update_sources(snapshot.get("sources", []))
+        if hasattr(self.dialog,'update_connection'):
+            self.dialog.update_connection(snapshot)
         if snapshot.get("available"):
             self._missing_at = 0
             self._manual = False
@@ -427,7 +430,8 @@ class Controller:
                 self.overlay.set_lyrics(Lyrics())
             self.overlay.snapshot = snapshot
             name = player_name(snapshot.get('source', ''))
-            self.overlay.status = f"已连接{name} · 点击播放" if snapshot.get('can_toggle') else f"已连接{name} · 等待播放器开放控制"
+            self.overlay.status = ('系统媒体键 · 跟随 Windows 当前媒体对象，无歌词时间轴' if snapshot.get('media_keys') else
+                                   f"已连接{name} · 点击播放" if snapshot.get('can_toggle') else f"已连接{name} · 等待播放器开放控制")
         elif not self._manual:
             if not self._missing_at:
                 self._missing_at = time.monotonic()
@@ -656,6 +660,9 @@ def main():
     app.setApplicationName("浮光歌词")
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(icon("app", size=64))
+    if '--connection-report' in sys.argv:
+        from .connection_probe import run_probe
+        return run_probe(app,sys.argv[1:])
     demo = "--demo" in sys.argv
     server = None
     if not demo and "--smoke-test" not in sys.argv:
@@ -670,6 +677,10 @@ def main():
             QMessageBox.critical(None, "浮光歌词", "无法启动本地单实例服务，请重试。")
             return 1
     controller = Controller(app, server, demo=demo)
+    if '--source' in sys.argv:
+        index=sys.argv.index('--source')
+        if index+1<len(sys.argv):
+            controller.monitor.command('source',sys.argv[index+1])
     if "--settings" in sys.argv:
         QTimer.singleShot(100, controller.open_settings)
     if "--smoke-test" in sys.argv:

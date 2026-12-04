@@ -353,8 +353,9 @@ class Overlay(QWidget):
             if self._progress_drag:
                 return self._pending_seek
             age = now - self._seek_sent_at
-            optimistic = self._pending_seek + (max(0, age) * self.snapshot.get('rate', 1) if self._seek_was_playing else 0)
-            if identity != self._seek_identity or age > 2.5:
+            tray_seek=self.snapshot.get('player')=='qqmusic' and self.snapshot.get('window_hidden')
+            optimistic = self._pending_seek + (max(0, age) * self.snapshot.get('rate', 1) if self._seek_was_playing and not tray_seek else 0)
+            if identity != self._seek_identity or age > (5 if tray_seek else 2.5):
                 self._pending_seek = None
             elif abs(result - optimistic) <= 1.5 and self.snapshot.get('at', 0) >= self._seek_sent_at:
                 self._pending_seek = None

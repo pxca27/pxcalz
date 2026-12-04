@@ -1,0 +1,6 @@
+{
+  "name": "其他 Windows 播放器",
+  "connection": "smtc",
+  "source": "",
+  "description": "source 留空自动选择；诊断报告 detected_sources 中可找到播放器公开的 Windows 来源 ID。connection 可改为 media_keys，仅支持全局媒体控制。"
+}

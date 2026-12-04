@@ -2,16 +2,21 @@
 import json
 import urllib.parse
 import urllib.request
+from pathlib import Path
+import hashlib
+import tempfile
+import time
 
 from .players import qq_recording_duration
 from .songmatch import singer_matches, title_matches
 from .timeline import verified_system_position
+from .core import DATA_DIR
 
 
 def _json(url, params):
     request = urllib.request.Request(url + '?' + urllib.parse.urlencode(params), headers={
         'User-Agent': 'Mozilla/5.0 FloatingLyrics', 'Referer': 'https://y.qq.com/'})
-    with urllib.request.urlopen(request, timeout=4) as response:
+    with urllib.request.urlopen(request, timeout=3) as response:
         return json.loads(response.read(2*1024*1024).decode('utf-8'))
 
 
@@ -22,24 +27,87 @@ def track_matches(track, title, artist, full_duration=0):
             and (not full_duration or abs(track.get('interval',0)-full_duration)<=2))
 
 
+def _detail(mid, identifier):
+    payload = {'req': {'module':'music.pf_song_detail_svr', 'method':'get_song_detail_yqq',
+                       'param':dict(song_mid=mid,song_id=int(identifier),song_type=0)}}
+    data = _json('https://u.y.qq.com/cgi-bin/musicu.fcg', {'data':json.dumps(payload)})
+    return data.get('req',{}).get('data',{}).get('track_info',{})
+
+
+def metadata_path(title,artist):
+    key=hashlib.sha256((title+'\0'+artist).encode('utf-8')).hexdigest()
+    return DATA_DIR/'qq-timelines'/(key+'.json')
+
+
+def cached_track(title,artist):
+    try:
+        data=json.loads(metadata_path(title,artist).read_text('utf-8'))
+        track=data['track']
+        if data['title']!=title or data['artist']!=artist or time.time()-data['fetched_at']>30*86400:
+            return None
+        return track if track_matches(track,title,artist,qq_recording_duration(title,artist)) else None
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        return None
+
+
+def save_track(title,artist,track):
+    if not track_matches(track,title,artist,qq_recording_duration(title,artist)):
+        return
+    path=metadata_path(title,artist);temporary=None
+    try:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,suffix='.tmp',delete=False) as stream:
+            temporary=Path(stream.name)
+            json.dump(dict(title=title,artist=artist,fetched_at=time.time(),track=track),stream,ensure_ascii=False)
+        temporary.replace(path)
+    except OSError:
+        pass  # Playback may still use the verified metadata in memory.
+    finally:
+        if temporary:temporary.unlink(missing_ok=True)
+
+
 def fetch_track(title, artist):
     """Worker-only, bounded public metadata query; never access UI/COM here."""
     full_duration = qq_recording_duration(title, artist)
-    data = _json('https://c.y.qq.com/soso/fcgi-bin/client_search_cp',
-                 dict(w=title+' '+artist, format='json', p=1, n=10))
+    try:
+        data = _json('https://c.y.qq.com/soso/fcgi-bin/client_search_cp',
+                     dict(w=title+' '+artist, format='json', p=1, n=10))
+    except (OSError,ValueError):
+        data={}
     candidates = [song for song in data.get('data',{}).get('song',{}).get('list',[])
                   if track_matches(song,title,artist,full_duration)]
     # Multiple recordings with the same display name require a native duration
     # match. Do not use the first search result to invent an excerpt origin.
     identities = {song.get('songmid') for song in candidates}
-    if len(identities)!=1:
-        return None
-    song = candidates[0]
-    payload = {'req': {'module':'music.pf_song_detail_svr', 'method':'get_song_detail_yqq',
-                       'param':dict(song_mid=song['songmid'],song_id=song['songid'],song_type=0)}}
-    data = _json('https://u.y.qq.com/cgi-bin/musicu.fcg', {'data':json.dumps(payload)})
-    track = data.get('req',{}).get('data',{}).get('track_info',{})
-    return track if track_matches(track,title,artist,full_duration) else None
+    if len(identities)==1:
+        song=candidates[0]
+        try:
+            track=_detail(song['songmid'],song['songid'])
+        except (OSError,ValueError):
+            track={}
+        if track_matches(track,title,artist,full_duration):
+            save_track(title,artist,track)
+            return track
+    # The legacy search route can time out independently of the detail API.
+    # Smartbox provides identifiers, but never use it as timing evidence:
+    # fetch full details and re-check singer, version and recording duration.
+    data=_json('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg',
+               dict(key=title+' '+artist,format='json'))
+    matches={}
+    for song in data.get('data',{}).get('song',{}).get('itemlist',[])[:4]:
+        if not singer_matches(artist,song.get('singer','')):
+            continue
+        try:
+            track=_detail(song['mid'],song['id'])
+        except (OSError,ValueError,KeyError):
+            continue
+        if track_matches(track,title,artist,full_duration):
+            matches[track.get('mid',song['mid'])]=track
+    if len(matches)==1:
+        track=next(iter(matches.values()))
+        save_track(title,artist,track)
+        return track
+    return None
 
 
 def excerpt_origin(track, duration):
@@ -68,6 +136,7 @@ def align_snapshot(snapshot, track):
     if not track:
         return result
     result['recording_duration'] = track.get('interval',0)
+    result['trial']=0<result.get('duration',0)<track.get('interval',0)-2
     if result.get('lyric_offset',0)>0:
         result.setdefault('lyric_alignment','播放器明确起点')
         return result
@@ -105,9 +174,14 @@ def merge_native(system, native, track=None):
         check = dict(native)
         if native.get('position',0)>result['duration']+1 and origin:
             check['position'] -= origin
-        result['position'] = max(0,min(result['duration'], verified_system_position(
-            position,check,system.get('playing'),system['at'])))
+        # QQ stops updating its accessible labels after close-to-tray. They
+        # remain valid objects but cannot overrule a live system media clock.
+        actual=position if native.get('window_hidden') else verified_system_position(
+            position,check,system.get('playing'),system['at'])
+        result['position'] = max(0,min(result['duration'],actual))
         for field in ('position','duration','at','timeline_valid','lyric_offset'):
             direct.pop(field,None)
     result.update(direct)
+    if system.get('timeline_valid') and native.get('window_hidden'):
+        result['timeline_source']='QQ 系统媒体进度（托盘）'
     return align_snapshot(result,track)

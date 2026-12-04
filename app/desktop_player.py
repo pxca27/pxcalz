@@ -3,6 +3,7 @@ from collections import deque
 import logging
 import re
 import time
+from contextlib import contextmanager
 
 from .kugou import KugouBridge
 from .players import PLAYER_NAMES, netease_track
@@ -38,6 +39,7 @@ class DesktopPlayerBridge:
         self.browser_hwnd = None
         self.minimized = False
         self.error_at = 0
+        self.accessibility_probe_at = 0
 
     def _keep_background_document(self):
         import win32gui
@@ -122,6 +124,16 @@ class DesktopPlayerBridge:
                 self.browser_hwnd = renderers[0]
                 root = UIAWrapper(UIAElementInfo(self.browser_hwnd))
         self.controls = [item for item, _ in self.walk(root)]
+        if self.kind=='netease' and len(self.controls)<=3 and self.browser_hwnd and now-self.accessibility_probe_at>10:
+            # Standard bounded accessibility requests can wake Chromium's
+            # native provider without restarting the player or touching shortcuts.
+            self.accessibility_probe_at=now
+            for object_id in (-4,-25):
+                try:
+                    win32gui.SendMessageTimeout(self.browser_hwnd,0x003D,0,object_id,2,150)
+                except Exception:
+                    pass
+            self.controls = [item for item, _ in self.walk(root)]
         self.buttons = []
         self.times = []
         panes = []
@@ -151,9 +163,14 @@ class DesktopPlayerBridge:
             slider = next((item for item, _ in self.walk(self.progress, 40)
                            if item.element_info.control_type == "Slider"), None)
             if slider:
-                pattern = slider.iface_range_value
-                if pattern.CurrentMaximum > pattern.CurrentMinimum:
-                    self.progress_range = (pattern.CurrentMinimum, pattern.CurrentMaximum)
+                try:
+                    pattern = slider.iface_range_value
+                    if pattern.CurrentMaximum > pattern.CurrentMinimum:
+                        self.progress_range = (pattern.CurrentMinimum, pattern.CurrentMaximum)
+                except Exception:
+                    # Some 3.x CEF versions expose a Slider without RangeValue.
+                    # Continue with actual fill geometry/text, not a failed read.
+                    pass
         self.refreshed = time.monotonic()
         return True
 
@@ -209,6 +226,7 @@ class DesktopPlayerBridge:
             else:
                 result["can_repeat"] = False
             if self.kind == "qqmusic":
+                result['window_hidden']=not bool(win32gui.IsWindowVisible(self.window.handle))
                 result['trial'] = any('正在试听' in item.window_text() for item in self.controls)
                 times = self.times
                 if len(times) >= 2:
@@ -246,7 +264,22 @@ class DesktopPlayerBridge:
                         index += 1
                     if fraction is not None:
                         result.update(position=max(0, min(duration, fraction * duration)), timeline_valid=True)
+                if not result.get('timeline_valid') and len(self.times)>=2:
+                    # Older desktop builds expose time text even when the fill
+                    # node layout differs. Require a same-row clock pair and
+                    # recording-length agreement, never a playlist duration.
+                    first,last=self.times[0],self.times[-1]
+                    a,b=first.rectangle(),last.rectangle()
+                    if abs(a.top-b.top)<=8:
+                        def clock_seconds(item):
+                            minutes,seconds=item.window_text().strip().split(':')
+                            return int(minutes)*60+int(seconds)
+                        position,total=clock_seconds(first),clock_seconds(last)
+                        if 0<=position<=total and total>0 and (not duration or abs(total-duration)<2):
+                            result.update(position=position,duration=total,timeline_valid=True)
             result["can_seek"] = bool(result.get("timeline_valid") and self.progress_control())
+            if self.kind=='netease' and not self.play and not self.progress:
+                result['connection_issue']='accessibility_unavailable'
             result["timeline_source"] = PLAYER_NAMES[self.kind] + "实时进度"
             # Preserve the original sample when an integer-second clock hasn't
             # advanced, allowing the renderer to interpolate at display rate.
@@ -276,7 +309,7 @@ class DesktopPlayerBridge:
             KugouBridge._click(item, hwnd or self.window.handle)
 
     @staticmethod
-    def _click_qq(item, hwnd, fraction=.5, inset=0):
+    def _click_qq(item, hwnd, fraction=.5, inset=0, hover_delay=.02):
         import win32gui
         import win32con
         rect = item.rectangle()
@@ -310,14 +343,70 @@ class DesktopPlayerBridge:
         packed = ((point[1] & 65535) << 16) | (point[0] & 65535)
         for message, flags in ((win32con.WM_MOUSEMOVE, 0), (win32con.WM_LBUTTONDOWN, 1),
                                (win32con.WM_MOUSEMOVE, 1), (win32con.WM_LBUTTONUP, 0)):
-            # These clients translate queued input before dispatch. SendMessage
-            # bypasses that step: the UI can react without seeking the decoder.
+            # These clients translate queued input before dispatch.
             win32gui.PostMessage(hwnd, message, flags, packed)
-            # In the paused detail view the transport is auto-hidden. Let
-            # queued hover reveal it before sending the one actual click.
-            time.sleep(.18 if immersive_transport and message == win32con.WM_MOUSEMOVE and not flags else .02)
+            time.sleep(max(hover_delay,.18 if immersive_transport else .02) if message == win32con.WM_MOUSEMOVE and not flags else .02)
 
-    def command(self, action, value=None):
+    @contextmanager
+    def _qq_tray_surface(self):
+        """Wake QQ's own playing transport, then restore the tray state.
+
+        Alpha one keeps the input surface alive. Restore the original style,
+        placement and hidden state even when native input fails.
+        """
+        import win32gui
+        import win32con
+        hwnd=self.window.handle
+        placement=win32gui.GetWindowPlacement(hwnd)
+        style=win32gui.GetWindowLong(hwnd,win32con.GWL_EXSTYLE)
+        foreground=win32gui.GetForegroundWindow()
+        layered=None
+        if style & win32con.WS_EX_LAYERED:
+            layered=win32gui.GetLayeredWindowAttributes(hwnd)
+        try:
+            win32gui.SetWindowLong(hwnd,win32con.GWL_EXSTYLE,style|win32con.WS_EX_LAYERED)
+            win32gui.SetLayeredWindowAttributes(hwnd,0,1,win32con.LWA_ALPHA)
+            win32gui.ShowWindow(hwnd,win32con.SW_SHOWNOACTIVATE)
+            time.sleep(.35)
+            self._tray_surface_active=True
+            self.refreshed=0
+            self.last=None
+            # Win32 visibility alone does not clear QQ's internal close-to-tray
+            # state: its first seek can be discarded. Its single-instance entry
+            # point wakes the existing client without guessing private messages.
+            import subprocess,win32process,psutil
+            process=psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1])
+            if process.name().lower()!='qqmusic.exe':
+                raise RuntimeError('QQ window no longer belongs to QQMusic')
+            subprocess.Popen([process.exe()],creationflags=subprocess.CREATE_NO_WINDOW)
+            time.sleep(.7)
+            self.refreshed=0
+            yield
+        finally:
+            if win32gui.IsWindow(hwnd):
+                win32gui.ShowWindow(hwnd,win32con.SW_HIDE)
+                win32gui.SetWindowPlacement(hwnd,(placement[0],win32con.SW_HIDE,placement[2],placement[3],placement[4]))
+                if layered is not None:
+                    win32gui.SetLayeredWindowAttributes(hwnd,*layered)
+                win32gui.SetWindowLong(hwnd,win32con.GWL_EXSTYLE,style)
+            self.refreshed=0
+            self.last=None
+            self._tray_surface_active=False
+            if foreground and win32gui.IsWindow(foreground):
+                try:win32gui.SetForegroundWindow(foreground)
+                except Exception:pass
+
+    def command(self,action,value=None):
+        import win32gui
+        if self.kind=='qqmusic' and action=='seek' and isinstance(value,dict) and value.get('playing'):
+            if self.window is None and not self.discover():
+                return False
+            if not win32gui.IsWindowVisible(self.window.handle):
+                with self._qq_tray_surface():
+                    return self._command(action,value)
+        return self._command(action,value)
+
+    def _command(self, action, value=None):
         if self.window is None or time.monotonic() - self.refreshed > 1:
             if not self.discover():
                 return False
@@ -400,9 +489,12 @@ class DesktopPlayerBridge:
                 # The time pane includes the thumb's radius at either end.
                 # Scale that inset with the native control height/DPI, rather
                 # than using the whole pane as the playable track.
-                self._click_qq(control, hwnd, max(0, min(1, float(value) / state["duration"])),
-                               inset=control.rectangle().height() * .3)
-                pause_restored = self._pause_qq() if not state.get('playing') else True
+                try:
+                    self._click_qq(control, hwnd, max(0, min(1, float(value) / state["duration"])),
+                                   inset=control.rectangle().height() * .3,
+                                   hover_delay=.2 if getattr(self,'_tray_surface_active',False) else .02)
+                finally:
+                    pause_restored = self._pause_qq() if not state.get('playing') else True
                 target = max(0, min(state['duration'], float(value)))
                 deadline = time.monotonic() + 2
                 accepted = False

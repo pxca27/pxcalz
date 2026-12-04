@@ -6,7 +6,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "发布包"
 SOURCE_FILES = ["README.md", "LICENSE", ".gitignore", ".gitattributes", "requirements.txt", "run.py",
-                "build.ps1", "download_fonts.py", "package_release.py", "preview.py", "使用说明.md", "CHANGELOG.md", "THIRD_PARTY.md", "测试记录.md"]
+                "build.ps1", "download_fonts.py", "package_release.py", "preview.py", "auto_connect.py", "自动连接与诊断.ps1", "自动连接与诊断.cmd", "使用说明.md", "CHANGELOG.md", "THIRD_PARTY.md", "测试记录.md"]
 
 
 def build_archives(source_only=False, portable=None):
@@ -25,7 +25,7 @@ def build_archives(source_only=False, portable=None):
                 archive.write(path, Path("浮光歌词") / relative)
         generated.append(portable_archive)
     selected = [ROOT / path for path in SOURCE_FILES]
-    for directory in [ROOT / "app", ROOT / "tests", ROOT / ".github", ROOT / "docs"]:
+    for directory in [ROOT / "app", ROOT / "tests", ROOT / ".github", ROOT / "docs", ROOT / "templates"]:
         selected.extend(path for path in directory.rglob("*") if path.is_file() and "__pycache__" not in path.parts)
     selected.extend((ROOT / "assets" / "fonts").glob("*/OFL.txt"))
     selected.append(ROOT / "assets" / "app.ico")

@@ -14,7 +14,7 @@ from app.overlay import Overlay
 from app.players import player_kind
 
 
-def verify(app, source, observe):
+def verify(app, source, observe, playing_only=False):
     monitor = MediaMonitor()
     monitor.preferred = source
     overlay = Overlay(Settings(perspective=0))
@@ -45,18 +45,21 @@ def verify(app, source, observe):
         if states[-1].get('playing') != playing:
             monitor.command('toggle')
             until(lambda state: state.get('playing') == playing)
-        pump(.6)
+        pump(2 if playing else .6)
 
     original = None
     monitor.start()
     try:
         original = until(lambda state: state.get('source') == source and state.get('can_seek') and state.get('timeline_valid'))
         print('SOURCE', source, json.dumps(original, ensure_ascii=True), flush=True)
-        for playing, fraction in ((False, .27), (True, .52)):
+        for playing, fraction in (((True,.15),(True,.52)) if playing_only else ((False,.27),(True,.52))):
             mode(playing)
             current = dict(states[-1])
             target = min(current['duration'] - observe - 4, current['duration'] * fraction)
             target = max(2, target)
+            if abs(target-current['position']) < 6:
+                target = min(current['duration']-observe-4,current['duration']*(.15 if fraction>.4 else .52))
+            assert abs(target-current['position']) >= 4, 'Seek must move far enough to detect ignored input'
             overlay.hovered = True
             overlay.grab()
             rect = overlay._control_rects['seek']
@@ -77,16 +80,23 @@ def verify(app, source, observe):
                                     duration=state.get('duration'), native_position=native.get('position'),
                                     native_at=native.get('at')))
             stable = [sample for sample in samples if sample['elapsed'] >= 3]
-            errors = [abs(sample['position'] - (target + (sample['elapsed'] if playing else 0))) for sample in stable]
-            passed = bool(stable) and max(errors) < 2 and all(sample['playing'] == playing and sample['title'] == current['title'] for sample in stable)
+            errors = [abs(sample['position'] - (target + (sample['elapsed'] if playing else 0))) if sample['position'] is not None else float('inf') for sample in stable]
+            arrived=next((sample for sample in samples if sample['elapsed']<=5 and
+                sample['position'] is not None and abs(sample['position']-target)<2 and abs(sample['position']-(current['position']+(sample['elapsed'] if playing else 0)))>3),None)
+            sustained=[sample for sample in samples if arrived and sample['elapsed']>=arrived['elapsed']]
+            drift=[abs(sample['position']-(arrived['position']+(sample['elapsed']-arrived['elapsed'] if playing else 0))) if sample['position'] is not None else float('inf') for sample in sustained]
+            passed=bool(arrived and sustained and sustained[-1]['elapsed']-arrived['elapsed']>=6) and max(drift,default=99)<1.5 and all(sample['playing']==playing and sample['title']==current['title'] for sample in sustained)
             row = dict(source=source, title=current['title'], playing=playing, target=target,
                        observe_seconds=observe, passed=passed, max_persistent_error=max(errors,default=None),
+                       seek_response_seconds=arrived['elapsed'] if arrived else None,
+                       max_playback_drift=max(drift,default=None),
                        samples=samples, notices=list(notices))
             rows.append(row)
-            print('PERSISTENCE',source,'playing',playing,'target',round(target,3),'passed',passed,'max error',round(max(errors,default=0),3),flush=True)
+            print('PERSISTENCE',source,'playing',playing,'target',round(target,3),'passed',passed,'response',row['seek_response_seconds'],'drift',row['max_playback_drift'],flush=True)
     finally:
         if original and states:
             print('RESTORING',source,'original playback position and state',flush=True)
+            mode(bool(playing_only))
             monitor.command('seek', original['position'])
             restore_ok = True
             try:
@@ -108,7 +118,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source',choices=('all','qqmusic','kugou','netease'),default='all')
     parser.add_argument('--observe',type=float,default=10)
-    parser.add_argument('--window-mode',choices=('keep','normal','minimized'),default='keep')
+    parser.add_argument('--playing-only',action='store_true')
+    parser.add_argument('--window-mode',choices=('keep','normal','minimized','tray'),default='keep')
     parser.add_argument('--output',type=Path,default=Path('build/seek-persistence.json'))
     args=parser.parse_args()
     app=QApplication([])
@@ -128,9 +139,17 @@ def main():
             placement=win32gui.GetWindowPlacement(window) if window else None
             visible=win32gui.IsWindowVisible(window) if window else None
             if window and args.window_mode!='keep':
-                win32gui.ShowWindow(window,win32con.SW_MINIMIZE if args.window_mode=='minimized' else win32con.SW_SHOWNOACTIVATE)
+                if args.window_mode=='tray':
+                    win32gui.PostMessage(window,win32con.WM_CLOSE,0,0)
+                    deadline=time.monotonic()+4
+                    while win32gui.IsWindowVisible(window) and time.monotonic()<deadline:
+                        app.processEvents();time.sleep(.02)
+                    if win32gui.IsWindowVisible(window):
+                        raise AssertionError('WM_CLOSE did not hide the player to tray; this is not a valid tray test')
+                else:
+                    win32gui.ShowWindow(window,win32con.SW_MINIMIZE if args.window_mode=='minimized' else win32con.SW_SHOWNOACTIVATE)
             try:
-                rows=verify(app,source,args.observe)
+                rows=verify(app,source,args.observe,args.playing_only)
                 for row in rows:row['window_mode']=args.window_mode
                 all_rows.extend(rows)
             except Exception as exc:

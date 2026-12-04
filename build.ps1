@@ -43,6 +43,10 @@ Copy-Item -LiteralPath '测试记录.md' -Destination 'dist\浮光歌词\测试�
 Copy-Item -LiteralPath 'docs' -Destination 'dist\浮光歌词' -Recurse -Force
 Copy-Item -LiteralPath 'README.md' -Destination 'dist\浮光歌词\README.md' -Force
 Copy-Item -LiteralPath 'CHANGELOG.md' -Destination 'dist\浮光歌词\CHANGELOG.md' -Force
+Copy-Item -LiteralPath 'auto_connect.py' -Destination 'dist\浮光歌词\auto_connect.py' -Force
+Copy-Item -LiteralPath '自动连接与诊断.ps1' -Destination 'dist\浮光歌词\自动连接与诊断.ps1' -Force
+Copy-Item -LiteralPath '自动连接与诊断.cmd' -Destination 'dist\浮光歌词\自动连接与诊断.cmd' -Force
+Copy-Item -LiteralPath 'templates' -Destination 'dist\浮光歌词' -Recurse -Force
 New-Item -ItemType Directory -Force -Path 'dist\浮光歌词\预览' | Out-Null
 foreach ($previewName in @('01-仅显示歌词.png','02-悬停控制栏.png','03-外观与快捷键.png','08-音量调节.png')) {
     Copy-Item -LiteralPath (Join-Path '预览' $previewName) -Destination 'dist\浮光歌词\预览' -Force

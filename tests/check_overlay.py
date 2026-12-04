@@ -196,6 +196,28 @@ def main():
     wheel(overlay, target, 120)
     wheel(overlay, target, 120)
     assert volumes[-2:] == [73, 78], "Wheel updates must accumulate before the player snapshot catches up"
+    # A tray wake can take longer than the normal seek timeout. Keep the
+    # selected position until the real clock arrives; never flash the old one.
+    overlay.snapshot=dict(source='Tencent.QQMusic',player='qqmusic',window_hidden=True,
+                          title='歌曲',artist='歌手',duration=60,position=45,at=103,playing=True)
+    overlay._pending_seek=12
+    overlay._progress_drag=False
+    overlay._seek_sent_at=100
+    overlay._seek_was_playing=True
+    overlay._seek_identity=tuple(overlay.snapshot.get(key) for key in ('source','title','artist','duration'))
+    overlay._seek_settle=0
+    with patch('app.overlay.time.monotonic',return_value=103):
+        assert overlay.position_seconds()==12
+        assert overlay._pending_seek==12
+        overlay.snapshot.update(position=12.4)
+        assert abs(overlay.position_seconds()-12)<.001
+        assert overlay._pending_seek is None
+    overlay._pending_seek=12
+    overlay._seek_settle=0
+    overlay.snapshot.update(position=45,at=106)
+    with patch('app.overlay.time.monotonic',return_value=106):
+        assert overlay.position_seconds()==45
+        assert overlay._pending_seek is None, 'An ignored seek must eventually show the actual player clock'
     overlay.hide()
     print("Overlay passed: fixed toolbar, scrolling, lyric fill, pointer feedback, seeking and text-free vertical volume with dragging and wheel adjustment.")
 

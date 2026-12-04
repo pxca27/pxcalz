@@ -29,7 +29,7 @@ def choose_media_source(sessions, native, preferred="", current=None, previous=N
     sources = list(dict.fromkeys([*sessions, *native]))
     if preferred:
         return preferred if preferred in sources else None
-    playing = [source for source in sources if player_kind(source) and
+    playing = [source for source in sources if
                sessions.get(source, native.get(source, {}).get('playing', False))]
     if current in playing:
         return current
@@ -56,6 +56,8 @@ def player_kind(source):
 
 
 def player_name(source):
+    if source=='system-media-keys':
+        return '系统媒体键（通用）'
     return PLAYER_NAMES.get(player_kind(source), source)
 
 
