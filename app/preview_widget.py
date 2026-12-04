@@ -4,14 +4,15 @@ import math
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from .core import Settings
 from .overlay import Overlay
 from .text_transform import lyric_transform
 from .chinese import simplified
-from .lyric_layout import wrap_lyric, block_flow, scroll_anchor, paint_block, index_at_anchor
+from .lyric_layout import prepare_blocks, cached_flow, scroll_anchor, paint_block, index_at_anchor
+from .frame_clock import FrameClock
 
 DEMO_LINES = ["风经过城市的路口", "把晚霞轻轻留在身后", "让音乐陪着我向前走", "这一刻自由不需要理由", "沿着心跳穿过漫长黑夜", "总有星光落在你左右", "把故事唱给明天听", "让每段旅程都有回声"]
 
@@ -88,11 +89,12 @@ class LyricPreview(QWidget):
         self.use_current = False
         self.animate = False
         self.started = time.monotonic()
+        self._background_key = None
+        self._background_image = None
         self.setMinimumSize(330, 360)
-        self.timer = QTimer(self)
+        self.timer = FrameClock(self)
         self.timer.timeout.connect(self._tick)
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.timer.start(16)
+        self.timer.start()
 
     def _tick(self):
         if self.isVisible() and (self.animate or self.use_current):
@@ -100,6 +102,7 @@ class LyricPreview(QWidget):
 
     def set_settings(self, settings):
         self.settings = settings
+        self.timer.refresh()
         self._update_height()
         self.update()
 
@@ -123,8 +126,19 @@ class LyricPreview(QWidget):
         rounded = QPainterPath()
         rounded.addRoundedRect(rect, 12, 12)
         painter.setClipPath(rounded)
-        background(painter, rect, self.background_style)
-        painter.fillRect(rect, QColor(6, 15, 27, 44))
+        background_key = (self.width(), self.height(), self.devicePixelRatioF(), self.background_style)
+        if background_key != self._background_key:
+            density = self.devicePixelRatioF()
+            image = QImage(math.ceil(self.width() * density), math.ceil(self.height() * density), QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(density)
+            image.fill(Qt.GlobalColor.transparent)
+            static = QPainter(image)
+            static.setRenderHint(QPainter.RenderHint.Antialiasing)
+            background(static, rect, self.background_style)
+            static.fillRect(rect, QColor(6, 15, 27, 44))
+            static.end()
+            self._background_image, self._background_key = image, background_key
+        painter.drawImage(QPointF(0, 0), self._background_image)
         small = QFont("Microsoft YaHei UI")
         small.setPixelSize(11)
         painter.setFont(small)
@@ -155,14 +169,13 @@ class LyricPreview(QWidget):
             lines = [line.text for line in self.source.lyrics.lines]
             index = max(0, self.source._index)
             scroll = max(0, self.source._scroll)
-        texts = [simplified(text) if self.settings.simplified else text for text in lines]
-        translations = [""] * len(texts)
+        translations = [""] * len(lines)
         if self.use_current and self.source and self.source.lyrics.lines and self.settings.translation:
-            translations = [simplified(line.translation) if self.settings.simplified else line.translation for line in self.source.lyrics.lines]
-        blocks = [wrap_lyric(text, font, (self.settings.width - 38) / 1.08, translations[index]) for index, text in enumerate(texts)]
+            translations = [line.translation for line in self.source.lyrics.lines]
+        texts, blocks, _ = prepare_blocks(tuple(zip(lines, translations)), font.toString(), (self.settings.width - 38) / 1.08, self.settings.simplified)
         max_height = max(1, min(body_height, (self.height() - 60) / scale))
         gap = max(font.pixelSize() * .18, line_height - metrics.height() * 1.08)
-        centers, sizes = block_flow(blocks, gap, max_height)
+        centers, sizes = cached_flow(blocks, gap, max_height)
         intro_target = self.source._intro_target if self.use_current and self.source and self.source._intro_active else None
         anchor = scroll_anchor(centers, scroll, intro_target)
         if intro_target:
@@ -185,6 +198,10 @@ class LyricPreview(QWidget):
             if not window_alpha:
                 continue
             emphasis = min(1 + .08 * max(0, 1 - abs(difference)), sizes[i] / max(1, block.height))
+            center = local_center.y() + centers[i] - anchor
+            bounds = QRectF(0, center - block.height * emphasis / 2, self.settings.width, block.height * emphasis)
+            if not painter.worldTransform().mapRect(bounds).intersects(QRectF(0, 40, self.width(), self.height() - 44)):
+                continue
             highlight = len(texts[i]) * progress if i == index else None
             if i == index and self.use_current and self.source and self.source.lyrics.lines:
                 line = self.source.lyrics.lines[i]
@@ -192,7 +209,7 @@ class LyricPreview(QWidget):
                            max(line.time + 5, self.source.snapshot.get("duration", 0) + self.source.snapshot.get("lyric_offset", 0)))
                 highlight = line.sung_characters(self.source.lyric_seconds() + self.settings.offset, end)
             paint_block(self, painter, block, font, self.settings.width,
-                local_center.y() + centers[i] - anchor, emphasis,
+                center, emphasis,
                 self.settings.color if i < index else self.settings.normal_color,
                 window_alpha * (1 if i == index else max(.65, .91 - abs(difference) * .07)), highlight)
         painter.restore()

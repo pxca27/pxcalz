@@ -73,6 +73,7 @@ Windows x64 便携版；没有可用发布附件时按文档用 Python 3.12 x64 
 - 字体、加粗、字号、缩放、行距、独立显示高度、左右 / 上下透视、平面旋转、简体转换。
 - 设置页背景铺满且固定，歌词实时预览；单击配置即时预览，确认后应用。
 - 数值参数均使用滑块与减号 / 加号按钮，显示当前结果；同步时间每次调整 0.1 秒。支持四种背景、命名配置、导入 / 导出及全局快捷键。
+- “画面刷新率”默认自动跟随窗口所在屏幕，换屏或刷新率变化时更新；也可选择 30 / 60 / 90 / 120 / 144 / 165 / 180 / 240 帧档位。歌词、悬停控制栏动画和设置预览沿用相同规则，隐藏窗口暂停绘制。帧率是绘制目标，实际显示受屏幕、Windows 合成和负载影响。
 - 锁定与鼠标穿透；可选 RTSS 歌词文本输出。
 - 音频及各播放器原生接口放在独立子进程中，故障时自动恢复；主程序退出后子进程自动结束。
 
@@ -139,12 +140,16 @@ GitHub Actions：进入 **Actions → Build Windows portable → Run workflow** 
 .\.venv\Scripts\python.exe -m tests.check_layout
 .\.venv\Scripts\python.exe -m tests.check_translation_ui
 .\.venv\Scripts\python.exe -m tests.check_karaoke_paint
+.\.venv\Scripts\python.exe -m tests.check_text_clarity
+.\.venv\Scripts\python.exe -m tests.check_refresh
 .\.venv\Scripts\python.exe -m tests.check_media_stability
 .\.venv\Scripts\python.exe -m tests.check_seek_persistence --window-mode minimized
 .\.venv\Scripts\python.exe -m tests.check_seek_persistence --window-mode normal
 ```
 
 UI 测试需要已下载的字体。`check_media_stability` 需要 Windows 媒体环境，验证跨线程内存回收、子进程故障恢复及退出清理。
+
+`check_refresh` 测量实际 Qt 绘制回调，检查自动 / 手动切换、刷新率变更、旧配置和隐藏恢复。可用 `--settings <settings.json>` 读取现有外观参与基准，不会写回配置；结果在 `build/refresh-regression.json`。它不测量 Windows 合成器实际送屏帧数，也不代表歌声同步精度。
 
 `check_seek_persistence` 需要实际运行播放器，逐家检查播放 / 暂停拖动后连续 10 秒是否保持目标进度；`--source qqmusic` / `kugou` / `netease` 可只测一家。它会临时改变播放状态、进度和播放器窗口状态，并尝试恢复；失败会记录，用户手动操作播放器时不宜同时运行。
 

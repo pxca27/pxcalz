@@ -19,6 +19,7 @@ from .lyrics import Worker
 from .fonts import BUILTIN_FAMILIES
 from .players import player_name
 from .preview_widget import LyricPreview
+from .frame_clock import FRAME_RATES
 from .widgets import DotSlider, ChoiceBox as QComboBox, FontChoiceBox as QFontComboBox
 
 STYLE = """
@@ -285,6 +286,13 @@ class SettingsDialog(QDialog):
             self.font_library.setItemData(self.font_library.count() - 1, QFont(family, 12), Qt.ItemDataRole.FontRole)
         self.font_library.currentIndexChanged.connect(self._library_selected)
         form.addRow("自带字体库", self.font_library)
+        self.frame_rate = QComboBox()
+        self.frame_rate.addItem("自动跟随屏幕", 0)
+        for rate in FRAME_RATES[1:]:
+            self.frame_rate.addItem(f"{rate} 帧", rate)
+        self.frame_rate.setCurrentIndex(max(0, self.frame_rate.findData(self.settings.frame_rate)))
+        self.frame_rate.setToolTip("自动跟随窗口所在屏幕的刷新率，换屏时更新；手动档位设置绘制目标。实际帧率取决于屏幕、系统和绘制负载。")
+        form.addRow("画面刷新率", self.frame_rate)
         self.size = QSpinBox()
         self.size.setRange(14, 64)
         self.size.setValue(self.settings.font_size)
@@ -665,6 +673,7 @@ class SettingsDialog(QDialog):
         values.simplified = self.simplified.isChecked()
         values.translation = self.translation.isChecked()
         values.auto_sync = self.auto_sync.isChecked()
+        values.frame_rate = self.frame_rate.currentData()
         values.x = self.x_position.value()
         values.y = self.y_position.value()
         values.height = self.area_height.value()
@@ -681,6 +690,7 @@ class SettingsDialog(QDialog):
             spin.valueChanged.connect(self.preview)
         self.font.currentFontChanged.connect(self.preview)
         self.alignment.currentIndexChanged.connect(self.preview)
+        self.frame_rate.currentIndexChanged.connect(self.preview)
         for check in (self.bold, self.locked, self.rtss, self.simplified, self.translation, self.auto_sync):
             check.toggled.connect(self.preview)
 
@@ -739,6 +749,7 @@ class SettingsDialog(QDialog):
         self.simplified.setChecked(settings.simplified)
         self.translation.setChecked(settings.translation)
         self.auto_sync.setChecked(settings.auto_sync)
+        self.frame_rate.setCurrentIndex(max(0, self.frame_rate.findData(settings.frame_rate)))
         self.shortcut.setKeySequence(QKeySequence(settings.shortcut))
         self.offset.setValue(settings.offset)
         self.update_sources(snapshot.get("sources", []))

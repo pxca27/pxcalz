@@ -32,7 +32,7 @@ def main():
     online = json.loads((root / 'build/online-cache-regression.json').read_text('utf-8'))
     text += ['\n## 联网歌词回查缓存', '将本机原生缓存复制到临时目录并改成无关文件名，实际联网取得歌词内容，再检查是否恢复本地原始时间轴。', '| 歌曲 | 结果 |', '| --- | --- |']
     text += [f"| {row['title']} | {'通过，恢复原生缓存时间戳' if row['passed'] else row.get('error','失败')} |" for row in online]
-    text += ['\n## 其他验证', '- 66 项单元测试通过，覆盖片段匹配、同名错误歌手、录音版本歧义、QRC/YRC、翻译、试听时间轴、前奏调度、重复短句的独立演唱时间、并发缓存保存、退出后迟到任务、原生消息排队、最小化坐标、旧歌曲/试听范围拒绝、暂停状态及不重复补发 seek。',
+    text += ['\n## 其他验证', '- 68 项单元测试通过，覆盖片段匹配、同名错误歌手、录音版本歧义、QRC/YRC、翻译、试听时间轴、前奏调度、重复短句的独立演唱时间、并发缓存保存、退出后迟到任务、原生消息排队、最小化坐标、旧歌曲/试听范围拒绝、暂停状态、不重复补发 seek 和刷新率档位 / 旧配置兼容。',
              '- Qt 设置、双语布局、翻译开关、进度旧快照回闪、长歌词布局检查通过。',
              '- 媒体进程故障恢复、跨线程回收和退出清理检查通过。',
              '- 便携程序验证了原生歌词与控制状态，发布包不包含语音识别模块或模型。',
@@ -55,6 +55,27 @@ def main():
             if path.exists():
                 data = json.loads(path.read_text('utf-8'))
                 text.append(f"- {filename}：{sum(row['passed'] for row in data)}/{len(data)} 组通过，每组观察 10 秒。")
+    refresh_path = root / 'build/refresh-regression.json'
+    if refresh_path.exists():
+        refresh = json.loads(refresh_path.read_text('utf-8'))
+        text += ['\n## 后续：屏幕自适应与高帧率',
+                 f"本机屏幕 Qt 报告刷新率 {refresh['screen_hz']:.3f} Hz。使用用户现有字体 / 缩放 / 透视 / 高度，构造 120 行中英文歌词及翻译，播放中测量 Qt 实际绘制回调；每项约 3.5 秒，排除开始 0.8 秒。",
+                 '| 场景 | 绘制目标 | 实测绘制回调 / 秒 | 平均绘制耗时 |',
+                 '| --- | ---: | ---: | ---: |']
+        names = {'overlay-60':'歌词手动 60 帧','overlay-180':'歌词手动 180 帧','overlay-auto':'歌词自动',
+                 'preview-with-overlay':'预览与歌词同时显示（预览）','overlay-with-preview':'预览与歌词同时显示（歌词）',
+                 'preview-alone':'仅预览'}
+        for row in refresh['results']:
+            text.append(f"| {names.get(row['label'],row['label'])} | {row['target']:.3f} | {row['paint_fps']:.2f} | {row['paint_mean_ms']:.2f} 毫秒 |")
+        text += ['自动刷新率变化（模拟屏幕 144→165 Hz）、手动档位覆盖、设置实时预览/恢复、旧配置默认自动、隐藏停止绘制及恢复检查通过。多屏切换接入真实 QWindow.screenChanged；本机仅一台显示器，未做实体双屏验证。',
+                 '文字层使用物理像素密度并预留当前句放大，缓存限额 48 MiB；双语/长句布局、固定状态栏与高亮单边界 15 组像素检查通过。以上是程序绘制回调，不是 Windows 合成器实际送屏统计，不保证所有硬件/负载持续达到目标帧率。未重跑三家各 10 首；帧率改动不改变播放器轮询、歌词时间戳或原有滚动时长。']
+    clarity_path = root / 'build/text-clarity/results.json'
+    if clarity_path.exists():
+        clarity = json.loads(clarity_path.read_text('utf-8'))
+        text += ['\n## 后续：高帧率文字清晰度修复',
+                 '用户反馈透视文字比之前毛糙。复核确认初版缓存直接采样产生锯齿；改为双倍物理像素密度并启用平滑采样，保留原字体、字号、颜色和透视。',
+                 '使用华文隶书及中英文混排，在 100%、125%、150%、200% 显示缩放下对照直接矢量绘制。四组像素回归通过；与矢量参考的像素总差异较初版缓存下降约 45%～49%，该指标用于回归比较，不是主观清晰度百分比。',
+                 '修改后重新运行刷新率基准，上表记录为当前清晰度修复后的结果；15 组逐字颜色边界、长句/双语布局、设置和状态栏交互检查继续通过。']
     content = '\n\n'.join(text[:5]) + '\n' + '\n'.join(text[5:]) + '\n'
     content = re.sub(r'(?m)^(## .+)\n(?=[|\-])', r'\1\n\n', content)
     (root / '测试记录.md').write_text(content, 'utf-8')

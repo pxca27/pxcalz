@@ -43,6 +43,7 @@ class Settings:
     simplified: bool = True
     translation: bool = True
     auto_sync: bool = True
+    frame_rate: int = 0
     locked: bool = False
     shortcut: str = "Ctrl+Alt+L"
     offset: float = 0.0
@@ -93,6 +94,8 @@ class Settings:
             s.scale = max(.25, min(3, float(s.scale)))
             s.line_spacing = max(1.1, min(3, float(s.line_spacing)))
             s.rtss_lines = max(1, min(5, int(s.rtss_lines)))
+            if s.frame_rate not in (0, 30, 60, 90, 120, 144, 165, 180, 240):
+                s.frame_rate = 0
             if not re.fullmatch(r"#[0-9a-fA-F]{6}", s.color) or not re.fullmatch(r"#[0-9a-fA-F]{6}", s.normal_color):
                 raise ValueError("颜色配置无效")
             return s

@@ -6,6 +6,7 @@ from bisect import bisect_right
 
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QFont, QFontMetricsF, QTextLayout, QTextOption
+from .chinese import simplified
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,24 @@ def block_flow(blocks, gap, max_height):
         centers.append(bottom + size / 2)
         bottom += size + gap
     return tuple(centers), tuple(sizes)
+
+
+@lru_cache(maxsize=24)
+def prepare_blocks(content, font_key, width, convert):
+    """Only rebuild static text, widths and wrapping when lyrics/style change."""
+    font = QFont()
+    font.fromString(font_key)
+    metrics = QFontMetricsF(font)
+    texts = tuple(simplified(text) if convert else text for text, _ in content)
+    blocks = tuple(wrap_lyric(text, font, width,
+                             simplified(translation) if convert else translation)
+                   for text, (_, translation) in zip(texts, content))
+    return texts, blocks, max((metrics.horizontalAdvance(text) for text in texts), default=300)
+
+
+@lru_cache(maxsize=24)
+def cached_flow(blocks, gap, max_height):
+    return block_flow(blocks, gap, max_height)
 
 
 def scroll_anchor(centers, scroll, intro_target=None):

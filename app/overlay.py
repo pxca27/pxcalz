@@ -3,9 +3,10 @@ from __future__ import annotations
 import math
 import time
 from functools import lru_cache
+from collections import OrderedDict
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QIcon, QLinearGradient, QPainter,
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QIcon, QImage, QLinearGradient, QPainter,
                           QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QSlider, QStyle, QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget, QWidgetAction
 
@@ -13,8 +14,9 @@ from .core import Lyrics, Settings, format_time
 from .native import click_through, raise_overlay
 from .text_transform import lyric_transform
 from .chinese import simplified
-from .lyric_layout import wrap_lyric, block_flow, scroll_anchor, paint_block, index_at_anchor
+from .lyric_layout import prepare_blocks, cached_flow, scroll_anchor, paint_block, index_at_anchor
 from .timeline import prelude_scroll
+from .frame_clock import FrameClock
 
 
 @lru_cache(maxsize=2048)
@@ -24,6 +26,47 @@ def _glyph_outline(text, font_key):
     path = QPainterPath()
     path.addText(QPointF(0, 0), font, text)
     return path
+
+
+_text_layers = OrderedDict()
+_text_layer_bytes = 0
+_TEXT_CACHE_LIMIT = 48 * 1024 * 1024
+
+
+def _text_layer(text, font_key, color, density, outline):
+    global _text_layer_bytes
+    key = (text, font_key, color, density, outline)
+    if key in _text_layers:
+        _text_layers.move_to_end(key)
+        return _text_layers[key]
+    font = QFont()
+    font.fromString(font_key)
+    path = _glyph_outline(text, font_key)
+    bounds = path.boundingRect().adjusted(-3, -3, 3, 3)
+    image = QImage(max(1, math.ceil(bounds.width() * density)),
+                   max(1, math.ceil(bounds.height() * density)), QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(density)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.translate(-bounds.left(), -bounds.top())
+    if outline:
+        stroke = max(.8, min(1.6, font.pixelSize() * .055))
+        painter.setPen(QPen(QColor(0, 0, 0, 210), stroke, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(QColor(0, 0, 0, 80))
+        painter.drawPath(path)
+    painter.fillPath(path, QColor(color))
+    painter.end()
+    result = image, bounds.topLeft()
+    cost = image.sizeInBytes()
+    if cost <= _TEXT_CACHE_LIMIT:
+        while _text_layers and _text_layer_bytes + cost > _TEXT_CACHE_LIMIT:
+            _, (old_image, _) = _text_layers.popitem(last=False)
+            _text_layer_bytes -= old_image.sizeInBytes()
+        _text_layers[key] = result
+        _text_layer_bytes += cost
+    return result
 
 
 def draw_icon(painter, name, color="#DDE5F0"):
@@ -194,6 +237,7 @@ class Overlay(QWidget):
         self._scroll_started = 0
         self._intro_active = False
         self._intro_target = 0
+        self._active_paint_rect = None
         self._last_raise = 0
         self.allow_raise = lambda: True
         self._last_progress = 0
@@ -221,10 +265,9 @@ class Overlay(QWidget):
         self._volume_value_at = 0
         self._volume_wheel_remainder = 0
         self._build_toolbar()
-        self.timer = QTimer(self)
+        self.timer = FrameClock(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.timer.start(16)
+        self.timer.start()
 
     def _build_toolbar(self):
         self.toolbar = QWidget(self)
@@ -285,6 +328,7 @@ class Overlay(QWidget):
 
     def set_lyrics(self, lyrics):
         self.lyrics = lyrics
+        self._active_paint_rect = None
         self._index = -1
         self._scroll = -1
         self._scroll_from = -1
@@ -361,6 +405,7 @@ class Overlay(QWidget):
     def tick(self):
         if not self.isVisible():
             return
+        previous_visual = (self._index, self._scroll, self.hovered, self._intro_active)
         local = self.mapFromGlobal(QCursor.pos())
         inside = self.rect().contains(local)
         if self._drag is not None or self._resize or self._height_resize or self._pressed_control or self._progress_drag or (self._volume_menu and self._volume_menu.isVisible()):
@@ -419,7 +464,15 @@ class Overlay(QWidget):
             if not self.progress.isSliderDown():
                 duration = self.snapshot.get("duration", 0)
                 self.progress.setValue(int(self.position_seconds() / duration * 10000) if duration else 0)
-        self.update()
+        if previous_visual == (self._index, self._scroll, self.hovered, self._intro_active) and self._active_paint_rect is not None:
+            # Once a line has settled, only its karaoke fill and the controls
+            # change. Avoid re-projecting all the already-painted neighbours.
+            self.update(self._active_paint_rect)
+            toolbar = self._control_rects.get('toolbar')
+            if self.hovered and toolbar:
+                self.update(self._transform().mapRect(toolbar).adjusted(-3, -3, 3, 3).toAlignedRect())
+        else:
+            self.update()
 
     def resizeEvent(self, event):
         self.toolbar.setGeometry(4, 4, self.width() - 8, self.HEADER - 12)
@@ -430,33 +483,26 @@ class Overlay(QWidget):
         font = QFont(font)
         font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
-        path = _glyph_outline(text, font.toString()).translated(x, baseline)
-        stroke = max(.8, min(1.6, font.pixelSize() * .055))
-        painter.setPen(QPen(QColor(0, 0, 0, int(210 * alpha)), stroke, Qt.PenStyle.SolidLine,
-                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        painter.setBrush(QColor(0, 0, 0, int(80 * alpha)))
-        painter.drawPath(path)
-        color = QColor(color)
-        color.setAlphaF(max(0, min(1, alpha)))
-        painter.fillPath(path, color)
+        # Supersample the contours at twice the physical pixel density. Nearest
+        # sampling of a barely oversized layer makes projected fine strokes
+        # jagged; smooth sampling must remain enabled for both color layers.
+        density = math.ceil(max(1, painter.device().devicePixelRatioF()) * 2 * 4) / 4
+        layer, origin = _text_layer(text, font.toString(), QColor(color).name(), density, True)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setOpacity(painter.opacity() * max(0, min(1, alpha)))
+        painter.drawImage(QPointF(x, baseline) + origin, layer)
         if highlight is not None and highlight > 0:
             metrics = QFontMetricsF(font)
             whole = min(len(text), int(highlight))
             edge = metrics.horizontalAdvance(text[:whole])
             if whole < len(text):
                 edge += (metrics.horizontalAdvance(text[:whole + 1]) - edge) * (highlight - whole)
-            width = max(1, metrics.horizontalAdvance(text))
-            accent = QColor(self.settings.color)
-            accent.setAlphaF(max(0, min(1, alpha)))
-            clear = QColor(accent)
-            clear.setAlpha(0)
-            brush = QLinearGradient(x, 0, x + width, 0)
-            brush.setColorAt(max(0, min(1, (edge - 2) / width)), accent)
-            brush.setColorAt(max(.0001, min(1, (edge + 2) / width)), clear if edge < width else accent)
-            # Projected drawText can restart the gradient for fallback-font
-            # runs (e.g. Chinese plus Jackson), creating a second sung prefix.
-            # Fill the shared glyph geometry once in the row's coordinates.
-            painter.fillPath(path, QBrush(brush))
+            played, _ = _text_layer(text, font.toString(), self.settings.color, density, False)
+            painter.setClipRect(QRectF(x + origin.x(), baseline + origin.y(),
+                                      max(0, edge - origin.x()), layer.height() / density), Qt.ClipOperation.IntersectClip)
+            painter.drawImage(QPointF(x, baseline) + origin, played)
+        painter.restore()
 
     def display_text(self, text):
         return simplified(text) if self.settings.simplified else text
@@ -574,8 +620,8 @@ class Overlay(QWidget):
         gap = max(actual_size * .18, line_height - metrics.height() * 1.08)
         flow_step = row_height * 1.08 + gap
         first_top = center_y - half * flow_step - row_height / 2
-        lengths = [metrics.horizontalAdvance(self.display_text(line.text)) for line in lines]
-        controls_width = max(lengths, default=300)
+        content = tuple((line.text, line.translation if self.settings.translation else '') for line in lines) if lines else tuple((text, '') for text in plain)
+        texts, blocks, controls_width = prepare_blocks(content, font.toString(), (self.width() - 38) / 1.08, self.settings.simplified)
         toolbar_rect = self._control_layout(first_top - 8, actual_size, controls_width)[-1]
         # The fixed controls and moving lyrics share one projected plane.
         # Adjacent local clip regions stay separate even with perspective.
@@ -584,10 +630,11 @@ class Overlay(QWidget):
         center_y += max(0, clip_top - first_top)
         self._lyric_clip_top = clip_top
         if self.hovered:
-            painter.save()
-            painter.setWorldTransform(self._transform(), combine=True)
-            self._draw_controls(painter, first_top - 8, actual_size, controls_width)
-            painter.restore()
+            if event.region().intersects(self._transform().mapRect(toolbar_rect).adjusted(-3, -3, 3, 3).toAlignedRect()):
+                painter.save()
+                painter.setWorldTransform(self._transform(), combine=True)
+                self._draw_controls(painter, first_top - 8, actual_size, controls_width)
+                painter.restore()
             # Keep the original toolbar's layout and perspective. Clip scrolling
             # text below its screen bounds so it cannot obscure the controls.
         else:
@@ -597,12 +644,8 @@ class Overlay(QWidget):
         painter.setWorldTransform(self._transform(), combine=True)
         painter.setClipRect(QRectF(8, clip_top, self.width() - 16, max(0, self.height() - 26 - clip_top)), Qt.ClipOperation.IntersectClip)
         if lines or plain:
-            texts = [self.display_text(line.text) for line in lines] if lines else [self.display_text(text) for text in plain]
-            blocks = [wrap_lyric(text, font, (self.width() - 38) / 1.08,
-                      self.display_text(lines[index].translation) if lines and self.settings.translation else "")
-                      for index, text in enumerate(texts)]
             max_block_height = max(1, self.height() - 26 - clip_top)
-            centers, sizes = block_flow(blocks, gap, max_block_height)
+            centers, sizes = cached_flow(blocks, gap, max_block_height)
             visible_center = max(0, self._scroll)
             anchor = scroll_anchor(centers, visible_center, self._intro_target if self._intro_active else None)
             if self._intro_active:
@@ -625,6 +668,11 @@ class Overlay(QWidget):
                 text_scale = min(emphasis, sizes[i] / max(1, block.height))
                 top, bottom = y - block.height * text_scale / 2, y + block.height * text_scale / 2
                 if bottom < clip_top or top > self.height() - 26:
+                    continue
+                screen_bounds = self._transform().mapRect(QRectF(8, top, self.width() - 16, bottom - top)).adjusted(-4, -4, 4, 4).toAlignedRect()
+                if i == self._index:
+                    self._active_paint_rect = screen_bounds
+                if not event.region().intersects(screen_bounds):
                     continue
                 edge_alpha = max(0, min(1, (bottom - clip_top) / max(8, actual_size * .4),
                                         (self.height() - 26 - top) / max(8, actual_size * .4)))
