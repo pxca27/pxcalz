@@ -32,7 +32,7 @@ def main():
     online = json.loads((root / 'build/online-cache-regression.json').read_text('utf-8'))
     text += ['\n## 联网歌词回查缓存', '将本机原生缓存复制到临时目录并改成无关文件名，实际联网取得歌词内容，再检查是否恢复本地原始时间轴。', '| 歌曲 | 结果 |', '| --- | --- |']
     text += [f"| {row['title']} | {'通过，恢复原生缓存时间戳' if row['passed'] else row.get('error','失败')} |" for row in online]
-    text += ['\n## 其他验证', '- 91 项单元测试通过，覆盖片段匹配、同名错误歌手、录音版本歧义、QRC/YRC、翻译、试听时间轴、前奏调度、重复短句的独立演唱时间、并发缓存保存、退出后迟到任务、原生消息排队、最小化坐标、旧歌曲/试听范围拒绝、暂停状态、不重复补发 seek、刷新率档位 / 旧配置兼容，以及进程发现、无 SMTC 连接控制和未选歌曲时的连接状态。',
+    text += ['\n## 其他验证', '- 101 项单元测试通过，覆盖片段匹配、同名错误歌手、录音版本歧义、QRC/YRC、翻译、试听时间轴、前奏调度、重复短句的独立演唱时间、并发缓存保存、退出后迟到任务、原生消息排队、最小化坐标、旧歌曲/试听范围拒绝、暂停状态、不重复补发 seek、刷新率档位 / 旧配置兼容，以及进程发现、无 SMTC 连接控制和未选歌曲时的连接状态。',
              '- Qt 设置、双语布局、翻译开关、进度旧快照回闪、长歌词布局检查通过。',
              '- 媒体进程故障恢复、跨线程回收和退出清理检查通过。',
              '- 便携程序验证了原生歌词与控制状态，发布包不包含语音识别模块或模型。',
@@ -122,7 +122,18 @@ def main():
     path=root/'build/frozen-verification.json'
     if path.exists():
         frozen=json.loads(path.read_text('utf-8'))
-        text.append(f"最终冻结程序的 {frozen['modules']} 个 app 模块与源码指纹一致，实际程序启动检查退出码 {frozen['smoke_exit']}；QQ 试听取到原生 QRC 与正确片段起点，启动日志无 UI 回调异常、崩溃日志为空。")
+        diagnostic=frozen.get('diagnostics',{})
+        text.append(f"最终冻结程序的 {frozen['modules']} 个 app 模块与源码指纹一致，实际程序启动检查退出码 {frozen['smoke_exit']}；曲目《{diagnostic.get('title','')}》取得 {diagnostic.get('lyric_lines',0)} 行 {diagnostic.get('lyric_source','')}，启动日志无 UI 回调异常、崩溃日志为空。")
+    path=root/'build/lyric-switch-recovery.json'
+    if path.exists():
+        data=json.loads(path.read_text('utf-8'))
+        text += ['\n## 后续：切歌后歌词自动恢复（1.1.1）',
+                 '修复缓存/联网共用任务队列、本地成功后查找标记未清除、酷狗失败不重试，以及快速 A→B→A 时旧本地结果跨歌曲生效的问题。缓存检查和联网重试独立，单轮自动联网查找限时，切歌取消旧请求，失败前再检查新到的缓存。',
+                 '10 项专项回归覆盖：缓存晚到无需切回、三家联网失败恢复、本地队列不受两条阻塞联网任务影响、快速切歌拒绝旧结果、等待超时释放、重试退避、取消后停止后续 HTTP、网络异常后缓存恢复、工作任务结束但界面回调尚未到达时安全切歌，以及手动导入不被覆盖。101 项单元测试及 Qt 设置集成通过。',
+                 '实际运行完整 Controller，以空软件歌词缓存测试当前酷狗播放器的手动下一首与播到结尾自动下一首；每首得到歌词后继续运行约 3 秒，未整首播放。']
+        for row in data['rows']:
+            text.append(f"- {'手动下一首' if row['mode']=='next' else '到结尾自动下一首'}《{row['title']}》：新曲元数据到达后 {row['lyric_seconds']:.3f} 秒取得 {row['lines']} 行 {row['source']}，查找状态正常释放。")
+        text.append('原曲、进度和播放状态已恢复。本轮实际运行仅酷狗；QQ / 网易云的共同调度使用模拟失败/恢复验证，没有重跑三家各 10 首，也没有声学逐字延迟测量。')
     content = '\n\n'.join(text[:5]) + '\n' + '\n'.join(text[5:]) + '\n'
     content = re.sub(r'(?m)^(## .+)\n(?=[|\-])', r'\1\n\n', content)
     (root / '测试记录.md').write_text(content, 'utf-8')

@@ -9,6 +9,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import sys
 import time
+import threading
 
 from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtGui import QAction, QCursor
@@ -41,6 +42,12 @@ class Controller:
         self.provider = LyricProvider()
         self.pool = QThreadPool(application)
         self.pool.setMaxThreadCount(3)
+        # Cached/native files must never queue behind a previous song's HTTP
+        # requests. Keep this lane independent of searches and update checks.
+        self.local_pool = QThreadPool(application)
+        self.local_pool.setMaxThreadCount(1)
+        self.lyric_pool = QThreadPool(application)
+        self.lyric_pool.setMaxThreadCount(2)
         # Qt's Windows accessibility wrappers must be finalized on the UI
         # thread. Network/import allocations in lyric workers can otherwise
         # trigger Python's automatic collector on a different thread.
@@ -90,6 +97,12 @@ class Controller:
         self._local_retry_active = False
         self._lookup_pending = False
         self._online_retry_at = 0
+        self._lookup_cancel = None
+        self._lookup_worker = None
+        self._lookup_started_at = 0
+        self._lookup_attempt = 0
+        self._song_epoch = 0
+        self._local_job = None
         self._manual = False
         self._missing_at = 0
         self._visible = True
@@ -381,21 +394,34 @@ class Controller:
             # Duration can fluctuate slightly; stable identity follows title/artist/source.
             key = identity(snapshot["title"], snapshot.get("artist", "") + "|" + snapshot.get("source", ""))
             if key != self._key:
+                self._cancel_lookup()
+                self._song_epoch += 1
+                self._lookup_attempt = 0
+                self._online_retry_at = 0
+                self._local_retry_at = 0
                 self._key = key
                 self.overlay.set_lyrics(Lyrics())
                 self.lookup(key)
-            elif ((self.overlay.lyrics.source != "酷狗本地 KRC" or player_kind(snapshot.get("source", "")) == "qqmusic")
+            if ((self.overlay.lyrics.source != "酷狗本地 KRC" or player_kind(snapshot.get("source", "")) == "qqmusic")
                   and self.overlay.lyrics.source != "本地导入"
-                  and player_kind(snapshot.get("source", "")) in ("kugou", "qqmusic")
                   and not self._local_retry_active and time.monotonic() >= self._local_retry_at):
                 self._retry_local_lyrics(key, snapshot)
-            elif (not self.overlay.lyrics.lines and not self.overlay.lyrics.instrumental
-                  and not self._lookup_pending and time.monotonic() >= self._online_retry_at
-                  and "kugou" not in snapshot.get("source", "").lower()):
+            # Local probing and online retry are independent. Neither may
+            # suppress the other, including KuGou and native-cache success.
+            if self._lookup_pending and time.monotonic() - self._lookup_started_at > 18:
+                self._cancel_lookup()
+                self._request += 1
+                self._online_retry_at = time.monotonic() + 2
+                self.overlay.status = "正在等待歌词缓存 · 稍后自动重试…"
+            if (not self.overlay.lyrics.lines and not self.overlay.lyrics.instrumental
+                  and self.overlay.lyrics.source != '本地导入'
+                  and not self._lookup_pending and time.monotonic() >= self._online_retry_at):
                 self.lookup(key)
         elif snapshot.get('connected') and not self._manual:
             self._missing_at = 0
             if self._key:
+                self._cancel_lookup()
+                self._song_epoch = getattr(self, '_song_epoch', 0) + 1
                 self._key = ""
                 self._request += 1
                 self.overlay.set_lyrics(Lyrics())
@@ -408,17 +434,32 @@ class Controller:
                 self.overlay.snapshot.update(position=self.overlay.position_seconds(), playing=False, at=time.monotonic())
             if time.monotonic() - self._missing_at > 3 or not self._key:
                 if self._key:
+                    self._cancel_lookup()
+                    self._song_epoch += 1
                     self._key = ""
                     self._request += 1
                     self.overlay.set_lyrics(Lyrics())
                 self.overlay.snapshot = snapshot
                 self.overlay.status = "检测到系统声音，等待播放器歌曲信息" if snapshot.get("audible") else "等待音乐响起"
 
+    def _cancel_lookup(self):
+        cancel = getattr(self, '_lookup_cancel', None)
+        if cancel is not None:
+            cancel.set()
+        worker = getattr(self, '_lookup_worker', None)
+        if worker is not None and self.lyric_pool.tryTake(worker):
+            worker._emit('finished')
+        self._lookup_worker = None
+        self._lookup_pending = False
+
     def lookup(self, key, force=False):
+        self._cancel_lookup()
         self._request += 1
         self._lookup_pending = True
+        self._lookup_started_at = time.monotonic()
+        self._lookup_attempt += 1
+        cancel = self._lookup_cancel = threading.Event()
         request = self._request
-        self._local_retry_at = time.monotonic() + .1
         snapshot = self.overlay.snapshot
         self.overlay.status = "正在寻找这首歌的歌词…"
         if force:
@@ -426,36 +467,57 @@ class Controller:
                 (self.provider.directory / f"{key}.json").unlink(missing_ok=True)
             except OSError:
                 pass
-        worker = Worker(self.provider.automatic, snapshot.get("title", ""), snapshot.get("artist", ""),
-                        snapshot.get("duration", 0), key, "kugou" in snapshot.get("source", "").lower(), snapshot.get("source", ""))
+        worker = Worker(self.provider.automatic_bounded, snapshot.get("title", ""), snapshot.get("artist", ""),
+                        snapshot.get("recording_duration") or snapshot.get("duration", 0), key,
+                        "kugou" in snapshot.get("source", "").lower(), snapshot.get("source", ""), cancel)
+        # Cancellation may run after run() returned but before queued signals
+        # reach the UI. Keep the QRunnable alive until Python releases it so
+        # tryTake cannot dereference an auto-deleted native object.
+        worker.setAutoDelete(False)
+        self._lookup_worker = worker
         worker.signals.done.connect(lambda lyrics: self._lookup_done(request, key, lyrics))
         worker.signals.failed.connect(lambda message: self._lookup_failed(request, key, message))
-        self.pool.start(worker)
+        self.lyric_pool.start(worker)
 
     def _lookup_done(self, request, key, lyrics):
-        if request == self._request and key == self._key:
+        if not self._quitting and request == self._request and key == self._key:
+            self._lookup_worker = None
             self._lookup_pending = False
-            self._online_retry_at = time.monotonic() + 15
+            self._online_retry_at = time.monotonic() + self._retry_delay()
             self.overlay.set_lyrics(lyrics)
             self.dialog.subtitle.setText(f"当前歌词来源：{lyrics.source or '本地'}")
 
+    def _retry_delay(self):
+        return (2, 4, 8, 15)[min(3, max(0, self._lookup_attempt - 1))]
+
     def _lookup_failed(self, request, key, message):
-        if request == self._request and key == self._key:
+        if not self._quitting and request == self._request and key == self._key:
+            self._lookup_worker = None
             self._lookup_pending = False
-            self._online_retry_at = time.monotonic() + 15
-            self.overlay.status = "暂未找到同步歌词 · 请在设置中搜索或导入"
-            self.show_notice(message)
+            self._online_retry_at = time.monotonic() + self._retry_delay()
+            log.info('Lyric lookup will retry for %s: %s', self.overlay.snapshot.get('title'), message)
+            self.overlay.status = "暂未取得歌词 · 正在等待缓存并自动重试…"
+            self.overlay.update()
 
     def _retry_local_lyrics(self, key, snapshot):
-        """KuGou may write its KRC after the song metadata has already changed."""
-        self._local_retry_at = time.monotonic() + .5
+        """Native files and player metadata can arrive after a track notification."""
+        self._local_retry_at = time.monotonic() + (.5 if not self.overlay.lyrics.lines else 2)
         self._local_retry_active = True
-        kind = player_kind(snapshot.get("source", ""))
-        reader = local_qq_lyrics if kind == "qqmusic" else local_lyrics
-        worker = Worker(reader, snapshot.get("title", ""), snapshot.get("artist", ""))
+        epoch = self._song_epoch
+        token = self._local_job = object()
+        worker = Worker(self.provider.local_available, snapshot.get("title", ""), snapshot.get("artist", ""),
+                        key, snapshot.get("source", ""))
         def complete(lyrics):
-            if key != self._key or not lyrics or (self.overlay.lyrics.source == lyrics.source and self.overlay.lyrics.revision == lyrics.revision):
+            if self._quitting or epoch != self._song_epoch or key != self._key or not lyrics:
                 return
+            if not (lyrics.lines or lyrics.instrumental or lyrics.plain):
+                return
+            current = self.overlay.lyrics
+            if current.source == '本地导入' or (current.source == lyrics.source and current.revision == lyrics.revision):
+                return
+            if current.lines and lyrics.source not in ('酷狗本地 KRC', 'QQ本地 QRC'):
+                return
+            self._cancel_lookup()
             self._request += 1  # Ignore a slower network failure for this song.
             if self.overlay.lyrics.source == lyrics.source:
                 self.overlay.lyrics = lyrics
@@ -468,10 +530,16 @@ class Controller:
             except OSError:
                 log.exception("Could not cache local lyrics")
         worker.signals.done.connect(complete)
-        worker.signals.finished.connect(lambda: setattr(self, "_local_retry_active", False))
-        self.pool.start(worker)
+        def finished():
+            if self._local_job is token:
+                self._local_job = None
+                self._local_retry_active = False
+        worker.signals.finished.connect(finished)
+        self.local_pool.start(worker)
 
     def select_lyrics(self, lyrics):
+        self._cancel_lookup()
+        self._song_epoch += 1
         self._request += 1
         if not self.overlay.snapshot.get("available") and not self._manual:
             self._manual = True
@@ -548,6 +616,7 @@ class Controller:
         if self._quitting:
             return
         self._quitting = True
+        self._cancel_lookup()
         log.info("Closing desktop application")
         self.cancel_preview()
         self.game_timer.stop()
@@ -562,6 +631,8 @@ class Controller:
         self.monitor.wait(7500)
         self.pool.clear()
         self.pool.waitForDone(1500)
+        self.lyric_pool.waitForDone(5500)
+        self.local_pool.waitForDone(1500)
         if self.server:
             self.server.close()
 

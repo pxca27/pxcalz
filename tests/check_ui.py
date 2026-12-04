@@ -28,7 +28,7 @@ assert "Noto Serif SC" in families
 with tempfile.TemporaryDirectory() as temp:
     directory = Path(temp)
     Settings(shortcut="Ctrl+Alt+Shift+F12").save(directory / "settings.json")
-    with patch("app.core.DATA_DIR", directory), patch("app.main.DATA_DIR", directory), patch("app.dialog.DATA_DIR", directory):
+    with patch("app.core.DATA_DIR", directory), patch("app.main.DATA_DIR", directory), patch("app.dialog.DATA_DIR", directory), patch("app.lyrics.DATA_DIR", directory):
         controller = Controller(app, demo=True)
         controller.overlay.timer.stop()
         controller.game_timer.stop()
@@ -167,17 +167,18 @@ with tempfile.TemporaryDirectory() as temp:
         # A KRC created after metadata arrival must recover automatically and
         # prevent an already-running online lookup from clearing the result.
         controller._key = "delayed-local"
+        overlay.snapshot['source'] = 'kugou'
         overlay.set_lyrics(Lyrics())
         late = Lyrics("迟到的缓存", "歌手", [LyricLine(1, "自动同步")], source="酷狗本地 KRC")
         def finish_local_worker():
-            pool = controller.pool
+            pool = controller.local_pool
             pool.waitForDone(2000)
             deadline = time.monotonic() + 2
             while controller._local_retry_active and time.monotonic() < deadline:
                 app.processEvents()
                 time.sleep(.005)
             assert not controller._local_retry_active
-        with patch("app.main.local_lyrics", side_effect=[None, late]):
+        with patch("app.lyrics.local_lyrics", side_effect=[None, late]):
             controller._retry_local_lyrics(controller._key, overlay.snapshot)
             finish_local_worker()
             assert not overlay.lyrics.lines

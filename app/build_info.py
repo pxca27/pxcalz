@@ -1,3 +1,3 @@
 """Release identity; build.ps1 stamps the repository revision when available."""
-VERSION = '1.1.0'
-SOURCE_REVISION = 'aeb49805748609ca75e5b0e2bb5db58a67062f04'
+VERSION = '1.1.1'
+SOURCE_REVISION = 'b0d40c7e41e015fe64e65207fc16483564d31501'

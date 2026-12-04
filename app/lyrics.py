@@ -8,6 +8,8 @@ import logging
 import re
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 from collections import defaultdict
 import urllib.error
 import urllib.parse
@@ -27,19 +29,50 @@ from .songmatch import singer_matches, text_key, title_matches
 
 log = logging.getLogger(__name__)
 _cache_write_locks = defaultdict(threading.Lock)
+_lookup_context = threading.local()
+
+
+class LookupCancelled(RuntimeError):
+    pass
+
+
+def check_lookup():
+    cancel = getattr(_lookup_context, 'cancel', None)
+    if cancel is not None and cancel.is_set():
+        raise LookupCancelled('歌曲已切换，停止旧歌词请求')
+    deadline = getattr(_lookup_context, 'deadline', None)
+    remaining = deadline - time.monotonic() if deadline is not None else 5
+    if remaining <= 0:
+        raise TimeoutError('本轮歌词查找超时，将自动重试')
+    return max(.05, min(5, remaining))
+
+
+@contextmanager
+def lookup_budget(cancel, seconds):
+    previous = getattr(_lookup_context, 'cancel', None), getattr(_lookup_context, 'deadline', None)
+    _lookup_context.cancel, _lookup_context.deadline = cancel, time.monotonic() + seconds
+    try:
+        check_lookup()
+        yield
+        check_lookup()
+    finally:
+        _lookup_context.cancel, _lookup_context.deadline = previous
 
 
 def get_json(url, params):
+    check_lookup()
     request = urllib.request.Request(url + "?" + urllib.parse.urlencode(params), headers={
         "User-Agent": "FloatingLyrics/1.0 (Windows desktop lyrics)",
         "Accept": "application/json", "Referer": "https://music.163.com/",
     })
     try:
-        response = urllib.request.urlopen(request, timeout=5)
+        response = urllib.request.urlopen(request, timeout=check_lookup())
     except (urllib.error.URLError, OSError):
-        response = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5)
+        response = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=check_lookup())
     with response:
-        return json.loads(response.read(4 * 1024 * 1024).decode("utf-8"))
+        data = response.read(4 * 1024 * 1024)
+    check_lookup()
+    return json.loads(data.decode("utf-8"))
 
 
 def parse_yrc(text):
@@ -86,6 +119,8 @@ class Worker(QRunnable):
     def run(self):
         try:
             result = self.function(*self.args)
+        except LookupCancelled:
+            pass
         except Exception as exc:
             log.exception("Background operation failed")
             self._emit("failed", str(exc))
@@ -117,7 +152,34 @@ class LyricProvider:
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
+    def local_available(self, title, artist, key, source):
+        """Read available lyrics without networking, including late native files."""
+        cached = self.cached(key)
+        if cached and cached.source == '本地导入':
+            return cached
+        kind = player_kind(source)
+        if kind == 'netease' and cached and cached.revision != 'translation-v1':
+            cached = None
+        native = (local_qq_lyrics(title, artist) if kind == 'qqmusic' else
+                  local_lyrics(title, artist) if kind == 'kugou' else None)
+        return native or cached
+
+    def automatic_bounded(self, title, artist, duration, key, prefer_kugou, source, cancel, seconds=12):
+        try:
+            with lookup_budget(cancel, seconds):
+                return self.automatic(title, artist, duration, key, prefer_kugou, source)
+        except Exception:
+            if cancel.is_set():
+                raise LookupCancelled('歌曲已切换，停止旧歌词请求')
+            # A file may arrive while an online endpoint fails. Always give
+            # it one final chance, even when search() raised rather than returned.
+            local = self.local_available(title, artist, key, source)
+            if local and (local.lines or local.instrumental or local.plain):
+                return local
+            raise
+
     def save(self, key, lyrics):
+        check_lookup()
         temporary = None
         try:
             with self._save_lock:
@@ -149,6 +211,7 @@ class LyricProvider:
         }
 
     def search(self, query):
+        check_lookup()
         items, errors = [], []
         try:
             items.extend(self.kugou_search(query))
@@ -179,6 +242,7 @@ class LyricProvider:
         return items
 
     def fetch(self, candidate):
+        check_lookup()
         if candidate["source"] == "酷狗在线歌词":
             raw = get_json("https://lyrics.kugou.com/download", {
                 "ver": 1, "client": "pc", "id": candidate["id"], "accesskey": candidate["accesskey"],
@@ -233,6 +297,7 @@ class LyricProvider:
                      source="酷狗在线歌词", synced=True) for item in data.get("candidates", [])[:20]]
 
     def automatic(self, title, artist, duration, key, prefer_kugou=False, source=""):
+        check_lookup()
         kind = player_kind(source)
         if kind == "qqmusic":
             local = local_qq_lyrics(title, artist)
@@ -304,6 +369,7 @@ class LyricProvider:
         plain = None
         attempted = 0
         for candidate in ranked:
+            check_lookup()
             if (self.score(candidate, title, artist, duration) < 0.76
                     or not singer_matches(artist, candidate['artist']) or not title_matches(title, candidate['title'])):
                 continue
@@ -334,6 +400,7 @@ class LyricProvider:
         queries = list(dict.fromkeys(((artist + ' ' + title).strip(), (artist + ' ' + base_title).strip())))
         references = []
         for query in queries:
+            check_lookup()
             try:
                 references.extend(self.kugou_search(query))
             except Exception:
@@ -343,6 +410,7 @@ class LyricProvider:
             references.sort(key=lambda item: self.score(item, title, artist, 0), reverse=True)
             attempted = {}
             for candidate in references:
+                check_lookup()
                 identifier = candidate['source'], candidate.get('id', str(candidate.get('raw', {}).get('id', '')))
                 if identifier in seen:
                     continue
