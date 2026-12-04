@@ -9,6 +9,39 @@ from .core import normalize
 from .songmatch import singer_matches, title_matches
 
 PLAYER_NAMES = {"kugou": "酷狗音乐", "qqmusic": "QQ音乐", "netease": "网易云音乐"}
+PLAYER_SOURCES = {"kugou": "kugou", "qqmusic": "Tencent.QQMusic", "netease": "cloudmusic.exe"}
+
+
+def running_player_sources():
+    """Discover known clients even when they have not registered an SMTC session."""
+    import psutil
+    names = {"kugou.exe": "kugou", "qqmusic.exe": "Tencent.QQMusic", "cloudmusic.exe": "cloudmusic.exe"}
+    present = set()
+    for process in psutil.process_iter(['name']):
+        name = (process.info.get('name') or '').lower()
+        if name in names:
+            present.add(names[name])
+    return [source for source in names.values() if source in present]
+
+
+def choose_media_source(sessions, native, preferred="", current=None, previous=None):
+    """Prefer actual playing clients, including those missing from Windows SMTC."""
+    sources = list(dict.fromkeys([*sessions, *native]))
+    if preferred:
+        return preferred if preferred in sources else None
+    playing = [source for source in sources if player_kind(source) and
+               sessions.get(source, native.get(source, {}).get('playing', False))]
+    if current in playing:
+        return current
+    if previous in playing:
+        return previous
+    if playing:
+        return playing[0]
+    if previous in sources:
+        return previous
+    active = [source for source in sessions if sessions[source]]
+    return (current if current in active else active[0] if active else current if current in sources else
+            next((source for source in sources if player_kind(source)), sources[0] if sources else None))
 
 
 def player_kind(source):

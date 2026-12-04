@@ -127,7 +127,12 @@ def paint_block(owner, painter, block, font, width, center, scale, color, alpha,
         if row.translation:
             row_font.setPixelSize(max(4, round(font.pixelSize() * .7)))
         metrics = QFontMetricsF(row_font)
-        x = 18 if owner.settings.alignment == "left" else (width - row.width * scale) / 2
+        if owner.settings.alignment == "right":
+            x = width - 18 - row.width * scale
+        elif owner.settings.alignment == "center":
+            x = (width - row.width * scale) / 2
+        else:
+            x = 18
         baseline = center + (offset + metrics.ascent()) * scale
         offset += metrics.height() * 1.08
         painter.save()

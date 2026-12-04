@@ -56,8 +56,8 @@ with tempfile.TemporaryDirectory() as temp:
         app.processEvents()
         assert dialog.isVisible() and not dialog.isMinimized()
         for spin in dialog.findChildren(QAbstractSpinBox):
-            assert spin in dialog._sliders and spin.isHidden(), "Every numeric parameter must use slider/buttons without an editable field"
-        assert len(dialog._sliders) == 13
+            assert spin in dialog._sliders and not spin.isHidden(), "Every numeric parameter must have an editable value beside slider/buttons"
+        assert len(dialog._sliders) == 14
         less, label, more = dialog._step_controls[dialog.offset]
         more.click()
         assert dialog.offset.value() == .1 and label.text() == "0.1 秒"
@@ -85,6 +85,9 @@ with tempfile.TemporaryDirectory() as temp:
         assert controller.overlay.settings.bold
         assert dialog.preview_canvas.settings.perspective == -28
         assert dialog.preview_canvas.settings.vertical_perspective == 20
+        dialog.letter_spacing.setValue(2.5)
+        assert controller.overlay.settings.letter_spacing == 2.5
+        assert dialog.collect_values().letter_spacing == 2.5
         assert asdict(controller.settings) == original, "Preview must not mutate saved settings"
         assert dialog.preview_canvas.grab().toImage() != first
         old_size, old_scale = dialog.size.value(), dialog.scale.value()

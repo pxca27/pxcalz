@@ -5,14 +5,14 @@ import hashlib
 import json
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QSignalBlocker
+from PySide6.QtCore import Qt, Signal, QSignalBlocker, QEvent
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFontComboBox, QFormLayout,
     QHBoxLayout, QLabel, QKeySequenceEdit, QLineEdit, QListWidget, QListWidgetItem,
     QMessageBox, QInputDialog, QPushButton, QScrollArea, QSlider, QAbstractSpinBox,
-    QFrame, QSpinBox, QTabWidget, QToolButton, QVBoxLayout, QWidget)
+    QFrame, QSpinBox, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 from .core import DATA_DIR, Settings, format_time
 from .lyrics import Worker
@@ -20,6 +20,8 @@ from .fonts import BUILTIN_FAMILIES
 from .players import player_name
 from .preview_widget import LyricPreview
 from .frame_clock import FRAME_RATES
+from .build_info import VERSION
+from .updates import REPO_URL
 from .widgets import DotSlider, ChoiceBox as QComboBox, FontChoiceBox as QFontComboBox
 
 STYLE = """
@@ -101,6 +103,8 @@ class SettingsDialog(QDialog):
     reset_requested = Signal()
     preview_requested = Signal(object)
     preview_finished = Signal()
+    update_requested = Signal()
+    auto_update_changed = Signal(bool)
 
     def __init__(self, settings, provider, pool, parent=None):
         super().__init__(parent)
@@ -117,6 +121,8 @@ class SettingsDialog(QDialog):
         self._normal_color = settings.normal_color
         self._sliders = {}
         self._step_controls = {}
+        self._zero_buttons = {}
+        self._numeric_editors = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 17, 22, 18)
         root.setSpacing(13)
@@ -137,6 +143,7 @@ class SettingsDialog(QDialog):
         self._lyrics()
         self._game()
         self._profiles()
+        self._about()
         self.message = QLabel("")
         self.message.setWordWrap(True)
         self.message.setStyleSheet("color:#137C69;min-height:20px;")
@@ -208,7 +215,7 @@ class SettingsDialog(QDialog):
         self.preview_canvas.use_current = checked
         self.preview_canvas.update()
 
-    def percent_control(self, spin, minimum=None, maximum=None):
+    def percent_control(self, spin, minimum=None, maximum=None, *, reset=False):
         row = QHBoxLayout()
         row.setSpacing(10)
         slider = DotSlider()
@@ -217,7 +224,7 @@ class SettingsDialog(QDialog):
                         round((spin.maximum() if maximum is None else maximum) * factor))
         slider.setValue(round(spin.value() * factor))
         slider.setSingleStep(max(1, round(spin.singleStep() * factor)))
-        slider.setMinimumWidth(110)
+        slider.setMinimumWidth(70 if reset else 90)
         slider.valueChanged.connect(lambda value: spin.setValue(value / factor) if factor != 1 else spin.setValue(value))
         def update_slider(value):
             unit = round(value * factor)
@@ -225,17 +232,17 @@ class SettingsDialog(QDialog):
                 slider.setRange(min(slider.minimum(), unit), max(slider.maximum(), unit))
                 slider.setValue(unit)
         spin.valueChanged.connect(update_slider)
-        # Keep the spin box as an internal numeric model for profiles and
-        # validation. Users interact only with the slider or step buttons.
-        spin.setParent(self)
-        spin.hide()
-        spin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Commit typed numbers on Enter/focus loss, using the same bounds and
+        # signals as the slider and fine-adjustment buttons.
         spin.setKeyboardTracking(False)
+        for editor in (spin, spin.lineEdit()):
+            self._numeric_editors[editor] = spin
+            editor.installEventFilter(self)
         spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         row.addWidget(slider, 1)
         group = QFrame()
         group.setObjectName("stepControl")
-        group.setFixedSize(126, 34)
+        group.setFixedSize(146, 36)
         group_layout = QHBoxLayout(group)
         group_layout.setContentsMargins(3, 2, 3, 2)
         group_layout.setSpacing(0)
@@ -248,24 +255,89 @@ class SettingsDialog(QDialog):
             button.setAutoRepeat(True)
             button.setAutoRepeatInterval(70)
             button.setToolTip(label)
-        result = QLabel()
+        result = spin
         result.setObjectName("parameterValue")
         result.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        result.setMinimumWidth(66)
-        def update_result(value):
-            text = f"{value:.{spin.decimals()}f}" if isinstance(spin, QDoubleSpinBox) else str(value)
-            result.setText(spin.prefix() + text + spin.suffix())
-            result.setAccessibleName("当前数值 " + result.text())
-        update_result(spin.value())
-        spin.valueChanged.connect(update_result)
+        result.setMinimumWidth(88)
+        result.setStyleSheet("QAbstractSpinBox {background:transparent;border:0;padding:0;min-height:24px;font-weight:600;} QAbstractSpinBox:focus {background:#FFFFFF;border:1px solid #249C81;border-radius:4px;}")
+        result.setToolTip("点击数值直接输入，按回车或移开焦点确认；也可拖动滑块或使用 ± 微调。")
         less.clicked.connect(lambda: spin.setValue(max(spin.minimum(), spin.value() - spin.singleStep())))
         more.clicked.connect(lambda: spin.setValue(min(spin.maximum(), spin.value() + spin.singleStep())))
         for widget in (less, result, more):
             group_layout.addWidget(widget)
         row.addWidget(group)
+        if reset:
+            zero = QToolButton()
+            zero.setText("归零")
+            zero.setStyleSheet("QToolButton {background:#EDF6F2;color:#167E6D;border:1px solid #C9E4D9;border-radius:6px;padding:6px;} QToolButton:hover {background:#DBEFE5;} QToolButton:pressed {background:#C5E4D6;}")
+            zero.setToolTip("将这一项角度恢复为 0°")
+            zero.clicked.connect(lambda: spin.setValue(0))
+            row.addWidget(zero)
+            self._zero_buttons[spin] = zero
         self._sliders[spin] = slider
         self._step_controls[spin] = (less, result, more)
         return row
+
+    def eventFilter(self, watched, event):
+        spin = self._numeric_editors.get(watched)
+        if spin is not None and event.type() == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                spin.interpretText()
+                spin.selectAll()
+                return True  # Enter confirms the number, not the dialog button.
+            if event.key() == Qt.Key.Key_Escape:
+                spin.lineEdit().setText(spin.prefix() + spin.textFromValue(spin.value()) + spin.suffix())
+                spin.clearFocus()
+                return True
+        return super().eventFilter(watched, event)
+
+    def _about(self):
+        tab=QWidget()
+        layout=QVBoxLayout(tab)
+        layout.setContentsMargins(20,20,20,20)
+        title=QLabel('浮光歌词 · '+VERSION)
+        title.setStyleSheet('font-size:20px;font-weight:600;color:#167E6D;')
+        layout.addWidget(title)
+        author=QLabel('原创者：离之忧\n抖音号：1106324393')
+        author.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        author.setStyleSheet('font-size:15px;line-height:1.6;padding:12px 0;')
+        layout.addWidget(author)
+        self.auto_update=QCheckBox('自动检查更新并通知')
+        self.auto_update.setChecked(True)
+        self.auto_update.toggled.connect(self.auto_update_changed)
+        layout.addWidget(self.auto_update)
+        self.update_status=QLabel('更新来源：'+REPO_URL)
+        self.update_status.setWordWrap(True)
+        layout.addWidget(self.update_status)
+        self.update_notes=QTextBrowser()
+        self.update_notes.setOpenExternalLinks(False)
+        self.update_notes.setStyleSheet('QTextBrowser {background:#F8FAFC;border:1px solid #DDE5EE;border-radius:8px;padding:10px;}')
+        self.update_notes.setPlainText('检查更新后，这里会显示新版功能与修复内容。')
+        layout.addWidget(self.update_notes,1)
+        row=QHBoxLayout()
+        self.check_update_button=QPushButton('检查更新')
+        self.check_update_button.clicked.connect(lambda:self.update_requested.emit())
+        row.addWidget(self.check_update_button)
+        self.download_update_button=QPushButton('下载新版 Windows 软件包')
+        self.download_update_button.setEnabled(False)
+        self.download_update_button.clicked.connect(self._download_update)
+        row.addWidget(self.download_update_button)
+        layout.addLayout(row)
+        self.paragraph(layout,'下载解压后，退出旧版并替换程序文件，保留“用户配置”文件夹；无需安装 Python 或重新部署。')
+        self._update_url=''
+        self.tabs.addTab(tab,'关于与更新')
+
+    def _download_update(self):
+        if self._update_url:
+            QDesktopServices.openUrl(QUrl(self._update_url))
+
+    def set_update_result(self,result):
+        self.check_update_button.setEnabled(True)
+        self.update_status.setText(result['title'])
+        # Plain text prevents release notes from loading remote images or HTML.
+        self.update_notes.setPlainText(result.get('notes',''))
+        self._update_url=result.get('url','') if result.get('kind')=='release' else ''
+        self.download_update_button.setEnabled(bool(self._update_url))
 
     def _appearance(self):
         tab = QWidget()
@@ -313,6 +385,14 @@ class SettingsDialog(QDialog):
         self.line_spacing.setSuffix(" %")
         self.line_spacing.setValue(round(self.settings.line_spacing * 100))
         form.addRow("上下行距", self.percent_control(self.line_spacing))
+        self.letter_spacing = QDoubleSpinBox()
+        self.letter_spacing.setRange(0, 12)
+        self.letter_spacing.setDecimals(1)
+        self.letter_spacing.setSingleStep(.5)
+        self.letter_spacing.setSuffix(" px")
+        self.letter_spacing.setValue(self.settings.letter_spacing)
+        self.letter_spacing.setToolTip("增加字之间的距离；大角度透视会另外自动补偿。原文和翻译一起生效。")
+        form.addRow("文字字距", self.percent_control(self.letter_spacing))
         self.area_height = QSpinBox()
         self.area_height.setRange(210, 1600)
         self.area_height.setSuffix(" px")
@@ -331,31 +411,39 @@ class SettingsDialog(QDialog):
         self.alignment = QComboBox()
         self.alignment.addItem("左对齐（参考图片）", "left")
         self.alignment.addItem("居中", "center")
-        self.alignment.setCurrentIndex(0 if self.settings.alignment == "left" else 1)
+        self.alignment.addItem("右对齐", "right")
+        self.alignment.setCurrentIndex({"left": 0, "center": 1, "right": 2}.get(self.settings.alignment, 0))
         form.addRow("对齐方式", self.alignment)
-        self.perspective = QSpinBox()
-        self.perspective.setRange(-65, 65)
-        self.perspective.setSuffix(" °")
-        self.perspective.setValue(self.settings.perspective)
-        self.perspective.setToolTip("负数：左侧向后；正数：右侧向后；0°：正面。")
-        form.addRow("左右翻转", self.percent_control(self.perspective))
-        self.vertical_perspective = QSpinBox()
-        self.vertical_perspective.setRange(-65, 65)
-        self.vertical_perspective.setSuffix(" °")
-        self.vertical_perspective.setValue(self.settings.vertical_perspective)
-        self.vertical_perspective.setToolTip("负数：上侧向后；正数：下侧向后；0°：正面。可与左右翻转组合。")
-        form.addRow("上下翻转", self.percent_control(self.vertical_perspective))
-        reset_perspective = QPushButton("恢复正面")
-        reset_perspective.clicked.connect(self.reset_perspective)
-        form.addRow("", reset_perspective)
+        views = QHBoxLayout()
+        for label, yaw, pitch in (("墙面", 55, 0), ("地板", 0, -55), ("天花板", 0, 55)):
+            button = QPushButton(label)
+            button.setToolTip("切换空间透视，保留整体倾斜和文字字距。")
+            button.clicked.connect(lambda checked=False, y=yaw, p=pitch: self.set_spatial_view(y, p))
+            views.addWidget(button)
+        form.addRow("空间视角", views)
         self.angle = QDoubleSpinBox()
-        self.angle.setRange(-180, 180)
+        self.angle.setRange(-360, 360)
         self.angle.setDecimals(1)
-        self.angle.setSingleStep(1)
+        self.angle.setSingleStep(.1)
         self.angle.setSuffix(" °")
         self.angle.setValue(self.settings.angle)
-        self.angle.setToolTip("负数向左倾斜，正数向右倾斜；0° 为水平。大角度时可放大歌词区域。")
-        form.addRow("整体旋转", self.percent_control(self.angle))
+        self.angle.setToolTip("独立调整整块歌词在画面内的斜向角度；可与墙面、地板、天花板透视组合，0° 为水平。")
+        form.addRow("整体倾斜", self.percent_control(self.angle, reset=True))
+        self.perspective = QSpinBox()
+        self.perspective.setRange(-90, 90)
+        self.perspective.setSuffix(" °")
+        self.perspective.setValue(self.settings.perspective)
+        self.perspective.setToolTip("真实旋转歌词平面，向左或向右最多 90°；90° 时与原平面垂直，从正面看仅剩侧边。")
+        form.addRow("左右翻转", self.percent_control(self.perspective, reset=True))
+        self.vertical_perspective = QSpinBox()
+        self.vertical_perspective.setRange(-90, 90)
+        self.vertical_perspective.setSuffix(" °")
+        self.vertical_perspective.setValue(self.settings.vertical_perspective)
+        self.vertical_perspective.setToolTip("向上或向下真实旋转最多 90°，形成地板或天花板视角；90° 时与原平面垂直。")
+        form.addRow("上下翻转", self.percent_control(self.vertical_perspective, reset=True))
+        reset_perspective = QPushButton("角度全部归零")
+        reset_perspective.clicked.connect(self.reset_perspective)
+        form.addRow("", reset_perspective)
         colors = QHBoxLayout()
         self.highlight_button = QPushButton("已播放颜色")
         self.normal_button = QPushButton("未播放颜色")
@@ -674,6 +762,7 @@ class SettingsDialog(QDialog):
         values.translation = self.translation.isChecked()
         values.auto_sync = self.auto_sync.isChecked()
         values.frame_rate = self.frame_rate.currentData()
+        values.letter_spacing = self.letter_spacing.value()
         values.x = self.x_position.value()
         values.y = self.y_position.value()
         values.height = self.area_height.value()
@@ -686,7 +775,7 @@ class SettingsDialog(QDialog):
 
     def _connect_preview(self):
         for spin in (self.size, self.scale, self.line_spacing, self.lines, self.opacity,
-                     self.angle, self.perspective, self.vertical_perspective, self.area_height, self.x_position, self.y_position, self.offset, self.rtss_lines):
+                     self.angle, self.perspective, self.vertical_perspective, self.area_height, self.x_position, self.y_position, self.offset, self.rtss_lines, self.letter_spacing):
             spin.valueChanged.connect(self.preview)
         self.font.currentFontChanged.connect(self.preview)
         self.alignment.currentIndexChanged.connect(self.preview)
@@ -705,6 +794,10 @@ class SettingsDialog(QDialog):
         self.perspective.setValue(0)
         self.vertical_perspective.setValue(0)
         self.angle.setValue(0)
+
+    def set_spatial_view(self, yaw, pitch):
+        self.perspective.setValue(yaw)
+        self.vertical_perspective.setValue(pitch)
 
     def reject(self):
         # Escape has the same cancel-preview semantics as the close button.
@@ -732,13 +825,14 @@ class SettingsDialog(QDialog):
         self.bold.setChecked(settings.bold)
         self.scale.setValue(round(settings.scale * 100))
         self.line_spacing.setValue(round(settings.line_spacing * 100))
+        self.letter_spacing.setValue(settings.letter_spacing)
         self.area_height.setValue(settings.height)
         self.angle.setValue(settings.angle)
         self.perspective.setValue(settings.perspective)
         self.vertical_perspective.setValue(settings.vertical_perspective)
         self.lines.setValue(settings.lines)
         self.opacity.setValue(settings.opacity)
-        self.alignment.setCurrentIndex(0 if settings.alignment == "left" else 1)
+        self.alignment.setCurrentIndex({"left": 0, "center": 1, "right": 2}.get(settings.alignment, 0))
         self._color, self._normal_color = settings.color, settings.normal_color
         self._update_color_buttons()
         self.x_position.setValue(settings.x)

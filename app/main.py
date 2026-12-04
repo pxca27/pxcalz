@@ -20,12 +20,13 @@ from .dialog import SettingsDialog
 from .lyrics import LyricProvider, Worker
 from .kugou import local_lyrics
 from .qqlyrics import local_qq_lyrics
-from .players import player_kind
+from .players import player_kind, player_name
 from .media import MediaMonitor
 from .native import GlobalHotkey, click_through, reveal_settings
 from .overlay import Overlay, icon
 from .rtss import RtssOutput
 from .fonts import load_fonts
+from .updates import check_updates
 
 log = logging.getLogger(__name__)
 _fault_stream = None
@@ -65,6 +66,8 @@ class Controller:
         self.dialog.preview_requested.connect(self.preview_settings)
         self.dialog.preview_finished.connect(self.cancel_preview)
         self.dialog.source_selected.connect(lambda source: self.monitor.command("source", source))
+        self.dialog.update_requested.connect(lambda:self.check_for_updates(manual=True))
+        self.dialog.auto_update_changed.connect(self.set_auto_update)
         self.hotkey = GlobalHotkey(application)
         self.hotkey.events.activated.connect(self.toggle_visibility)
         try:
@@ -92,6 +95,19 @@ class Controller:
         self._visible = True
         self._quitting = False
         self._rtss_retry_at = 0
+        self._update_busy=False
+        self._update_notified=''
+        self._update_state={}
+        try:
+            self._update_state=json.loads((DATA_DIR/'updates.json').read_text('utf-8'))
+            if not isinstance(self._update_state,dict):
+                self._update_state={}
+        except (OSError,ValueError):
+            pass
+        self.dialog.auto_update.setChecked(self._update_state.get('enabled',True) is not False)
+        self.update_timer=QTimer(application)
+        self.update_timer.timeout.connect(self.check_for_updates)
+        self.update_timer.start(6*60*60*1000)
         self.monitor = MediaMonitor()
         self.monitor.command("sync", self.settings.auto_sync)
         self.monitor.snapshot.connect(self.on_snapshot)
@@ -101,6 +117,7 @@ class Controller:
         self.menu = self.create_menu()
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self.tray_activated)
+        self.tray.messageClicked.connect(self.open_update_details)
         self.tray.show()
         self.restore_to_screen()
         self.overlay.show()
@@ -115,6 +132,48 @@ class Controller:
         else:
             self.monitor.start()
             QTimer.singleShot(1800, lambda: self.show_notice("软件已启动。鼠标靠近歌词可显示歌名和控制栏；托盘图标可打开设置。", tray=True))
+            if '--smoke-test' not in sys.argv:
+                QTimer.singleShot(5000,self.check_for_updates)
+
+    def set_auto_update(self, enabled):
+        self._update_state=getattr(self,'_update_state',{})
+        self._update_state['enabled']=enabled
+        try:
+            (DATA_DIR/'updates.json').write_text(json.dumps(self._update_state,ensure_ascii=False),'utf-8')
+        except OSError:
+            log.warning('Could not save update preferences',exc_info=True)
+
+    def open_update_details(self):
+        if self._update_notified:
+            self.open_settings()
+            self.dialog.tabs.setCurrentIndex(4)
+
+    def check_for_updates(self, manual=False):
+        if self._quitting or self._update_busy or (not manual and not self.dialog.auto_update.isChecked()):
+            return
+        self._update_busy=True
+        self.dialog.check_update_button.setEnabled(False)
+        self.dialog.update_status.setText('正在检查 GitHub 更新…')
+        worker=Worker(check_updates)
+        def done(result):
+            self._update_busy=False
+            if self._quitting:
+                return
+            self.dialog.set_update_result(result)
+            identifier=result['id']
+            if result['kind'] in ('release','source') and self._update_state.get('notified')!=identifier:
+                self._update_notified=identifier
+                self._update_state['notified']=identifier
+                self.set_auto_update(self.dialog.auto_update.isChecked())
+                self.tray.showMessage('浮光歌词 · '+result['title'],result['notes'][:220],
+                                      QSystemTrayIcon.MessageIcon.Information,8000)
+        def failed(message):
+            self._update_busy=False
+            if not self._quitting:
+                self.dialog.set_update_result(dict(kind='error',title='检查更新失败，可稍后重试',notes=message,url=''))
+        worker.signals.done.connect(done)
+        worker.signals.failed.connect(failed)
+        self.pool.start(worker)
 
     def create_menu(self):
         menu = QMenu()
@@ -125,8 +184,14 @@ class Controller:
             item = menu.addAction(text)
             item.triggered.connect(lambda checked=False, a=action: self.action(a))
         menu.addSeparator()
+        menu.addAction("检查更新", lambda:(self.open_update_details_from_menu()))
         menu.addAction("退出浮光歌词", self.quit)
         return menu
+
+    def open_update_details_from_menu(self):
+        self.open_settings()
+        self.dialog.tabs.setCurrentIndex(4)
+        self.check_for_updates(manual=True)
 
     def ensure_initial_profiles(self):
         directory = DATA_DIR / "profiles"
@@ -328,6 +393,15 @@ class Controller:
                   and not self._lookup_pending and time.monotonic() >= self._online_retry_at
                   and "kugou" not in snapshot.get("source", "").lower()):
                 self.lookup(key)
+        elif snapshot.get('connected') and not self._manual:
+            self._missing_at = 0
+            if self._key:
+                self._key = ""
+                self._request += 1
+                self.overlay.set_lyrics(Lyrics())
+            self.overlay.snapshot = snapshot
+            name = player_name(snapshot.get('source', ''))
+            self.overlay.status = f"已连接{name} · 点击播放" if snapshot.get('can_toggle') else f"已连接{name} · 等待播放器开放控制"
         elif not self._manual:
             if not self._missing_at:
                 self._missing_at = time.monotonic()
@@ -477,6 +551,7 @@ class Controller:
         log.info("Closing desktop application")
         self.cancel_preview()
         self.game_timer.stop()
+        self.update_timer.stop()
         self.gc_timer.stop()
         self.rtss.close()
         self.hotkey.close()

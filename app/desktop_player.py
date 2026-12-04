@@ -90,7 +90,9 @@ class DesktopPlayerBridge:
             handles = []
             def collect(hwnd, _):
                 classname = win32gui.GetClassName(hwnd)
-                if (self.kind == "qqmusic" and classname == "TXGuiFoundation" and " - " in win32gui.GetWindowText(hwnd)) or (self.kind == "netease" and classname == "OrpheusBrowserHost"):
+                caption = win32gui.GetWindowText(hwnd).strip()
+                qq_main = classname == "TXGuiFoundation" and (" - " in caption or caption in ('QQ音乐', 'QQMusic', 'QQ Music'))
+                if (self.kind == "qqmusic" and qq_main) or (self.kind == "netease" and classname == "OrpheusBrowserHost"):
                     try:
                         process = psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1])
                         if process.name().lower() == ("qqmusic.exe" if self.kind == "qqmusic" else "cloudmusic.exe"):
@@ -185,16 +187,14 @@ class DesktopPlayerBridge:
                 if not self.discover():
                     return None
             caption = win32gui.GetWindowText(self.window.handle).strip()
-            if " - " not in caption:
-                return None
-            title, artist = caption.rsplit(" - ", 1)
+            title, artist = caption.rsplit(" - ", 1) if " - " in caption else ("", "")
             if caption != self.caption:
                 self.caption = caption
-                self.metadata = (netease_track(title, artist) or {}) if self.kind == "netease" else {}
+                self.metadata = (netease_track(title, artist) or {}) if self.kind == "netease" and title else {}
                 self.metadata_at = time.monotonic()
                 self.discover()
                 self.last = None
-            result = dict(available=True, title=title, artist=artist, player=self.kind,
+            result = dict(available=bool(title), connected=True, title=title, artist=artist, player=self.kind,
                           at=time.monotonic(), timeline_valid=False, can_seek=False,
                           can_toggle=self.play is not None,
                           can_next=self.button(("下一曲", "下一首", "next")) is not None,
@@ -217,7 +217,7 @@ class DesktopPlayerBridge:
                         return int(minutes) * 60 + int(secs)
                     result.update(position=seconds(times[0].window_text()), duration=seconds(times[1].window_text()), timeline_valid=True)
             else:
-                if not self.metadata and time.monotonic() - self.metadata_at > 1:
+                if title and not self.metadata and time.monotonic() - self.metadata_at > 1:
                     self.metadata = netease_track(title, artist) or {}
                     self.metadata_at = time.monotonic()
                 result.update(self.metadata)
@@ -292,11 +292,13 @@ class DesktopPlayerBridge:
             normal = win32gui.GetWindowPlacement(hwnd)[4]
             right, bottom = left + normal[2] - normal[0], top + normal[3] - normal[1]
         ancestor = item
+        immersive_transport = False
         for _ in range(8):
             area = ancestor.rectangle()
             if (abs(area.left - left) < 3 and abs(area.right - right) < 3
                     and 0 < area.height() < 200 and abs(area.top - bottom) < 3):
                 y += bottom - area.bottom
+                immersive_transport = True
                 break
             try:
                 ancestor = ancestor.parent()
@@ -311,7 +313,9 @@ class DesktopPlayerBridge:
             # These clients translate queued input before dispatch. SendMessage
             # bypasses that step: the UI can react without seeking the decoder.
             win32gui.PostMessage(hwnd, message, flags, packed)
-            time.sleep(.02)
+            # In the paused detail view the transport is auto-hidden. Let
+            # queued hover reveal it before sending the one actual click.
+            time.sleep(.18 if immersive_transport and message == win32con.WM_MOUSEMOVE and not flags else .02)
 
     def command(self, action, value=None):
         if self.window is None or time.monotonic() - self.refreshed > 1:

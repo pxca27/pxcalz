@@ -32,6 +32,7 @@ class Settings:
     bold: bool = False
     scale: float = 1.0
     line_spacing: float = 1.85
+    letter_spacing: float = 0.0
     lines: int = 7
     opacity: int = 95
     color: str = "#81F4D0"
@@ -88,9 +89,10 @@ class Settings:
             s.lines = max(1, min(11, int(s.lines)))
             s.opacity = max(0, min(100, int(s.opacity)))
             s.offset = max(-300, min(300, float(s.offset)))
-            s.angle = max(-180, min(180, float(s.angle)))
-            s.perspective = max(-65, min(65, int(s.perspective)))
-            s.vertical_perspective = max(-65, min(65, int(s.vertical_perspective)))
+            s.angle = max(-360, min(360, float(s.angle)))
+            s.perspective = max(-90, min(90, int(math.remainder(s.perspective, 360))))
+            s.vertical_perspective = max(-90, min(90, int(math.remainder(s.vertical_perspective, 360))))
+            s.letter_spacing = max(0, min(12, float(s.letter_spacing)))
             s.scale = max(.25, min(3, float(s.scale)))
             s.line_spacing = max(1.1, min(3, float(s.line_spacing)))
             s.rtss_lines = max(1, min(5, int(s.rtss_lines)))

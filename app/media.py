@@ -7,9 +7,10 @@ import time
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QThread, Signal
-from .players import player_kind, player_name
+from .players import player_kind, player_name, running_player_sources, choose_media_source
 from .core import normalize
 from .timeline import SampleClock, verified_system_position
+from .qq_timeline import fetch_track, align_snapshot, merge_native
 
 log = logging.getLogger(__name__)
 
@@ -32,9 +33,35 @@ class MediaMonitor(QThread):
         self._native_clock = SampleClock()
         self.auto_sync = True
         self._seeking_until = 0
+        self._native_source = None
+        self._previous_source = None
+        self._running_sources = []
+        self._source_scan_at = 0
+        self._qq_metadata_key = None
+        self._qq_metadata_task = None
+        self._qq_metadata = None
+        self._qq_metadata_retry = 0
 
     def command(self, action, value=None):
         self.commands.put((action, value))
+
+    def _qq_track(self, title, artist):
+        key = (title,artist)
+        if key != self._qq_metadata_key:
+            if self._qq_metadata_task:
+                self._qq_metadata_task.cancel()
+            self._qq_metadata_key, self._qq_metadata = key, None
+            self._qq_metadata_task, self._qq_metadata_retry = None, 0
+        if self._qq_metadata_task and self._qq_metadata_task.done():
+            try:
+                self._qq_metadata = self._qq_metadata_task.result()
+            except Exception:
+                log.debug('QQ excerpt metadata unavailable',exc_info=True)
+            self._qq_metadata_task = None
+            self._qq_metadata_retry = time.monotonic()+60
+        if not self._qq_metadata_task and self._qq_metadata is None and time.monotonic()>=self._qq_metadata_retry:
+            self._qq_metadata_task = asyncio.create_task(asyncio.to_thread(fetch_track,title,artist))
+        return self._qq_metadata
 
     def stop(self):
         self.stopping = True
@@ -87,6 +114,11 @@ class MediaMonitor(QThread):
             self._native_clock = SampleClock()
             self._seeking_until = time.monotonic() + .8
         if not session:
+            bridge = self._bridge(self._native_source) if self._native_source else None
+            if bridge and action in ('toggle', 'next', 'previous', 'seek', 'repeat', 'volume'):
+                if not bridge.command(action, value):
+                    self.notice.emit("播放器当前界面未开放这项控制，请恢复播放器主窗口。")
+                return
             self.notice.emit("没有可控制的播放器，请先打开音乐播放器并播放歌曲。")
             return
         bridge = self._bridge(session.source_app_user_model_id)
@@ -141,20 +173,22 @@ class MediaMonitor(QThread):
                         log.exception("Media command failed")
                         self.notice.emit("播放器暂时没有响应这项操作。")
                 sessions = list(manager.get_sessions()) if manager else []
-                sources = [s.source_app_user_model_id for s in sessions]
-                session = None
-                if self.preferred:
-                    session = next((s for s in sessions if s.source_app_user_model_id == self.preferred), None)
-                else:
-                    current = manager.get_current_session() if manager else None
-                    playing = [s for s in sessions if int(s.get_playback_info().playback_status) == 4]
-                    supported = [s for s in playing if player_kind(s.source_app_user_model_id)]
-                    session = next((s for s in supported if current and s.source_app_user_model_id == current.source_app_user_model_id), None)
-                    session = session or (supported[0] if supported else None)
-                    session = session or next((s for s in playing if current and s.source_app_user_model_id == current.source_app_user_model_id), None)
-                    session = session or (playing[0] if playing else current)
-                    session = session or next((s for s in sessions if player_kind(s.source_app_user_model_id)), None)
+                if time.monotonic() >= self._source_scan_at:
+                    self._running_sources = running_player_sources()
+                    self._source_scan_at = time.monotonic() + 2
+                native = {}
+                for source in self._running_sources:
+                    direct = self._bridge(source).read()
+                    if direct and (direct.get('available') or direct.get('connected')):
+                        native[source] = direct
+                sources = list(dict.fromkeys([s.source_app_user_model_id for s in sessions] + self._running_sources))
+                current = manager.get_current_session() if manager else None
+                selected = choose_media_source(
+                    {s.source_app_user_model_id: int(s.get_playback_info().playback_status) == 4 for s in sessions},
+                    native, self.preferred, current.source_app_user_model_id if current else None, self._previous_source)
+                session = next((s for s in sessions if s.source_app_user_model_id == selected), None)
                 self._session = session
+                self._native_source = selected if session is None else None
                 result = {"available": False, "sources": sources, "audible": self._peak(), "at": time.monotonic()}
                 if session:
                     source = session.source_app_user_model_id
@@ -186,6 +220,9 @@ class MediaMonitor(QThread):
                                   can_next=controls.is_next_enabled, can_previous=controls.is_previous_enabled,
                                   can_toggle=controls.is_play_pause_toggle_enabled, at=time.monotonic())
                     result["lyric_offset"] = max(0, timeline.start_time.total_seconds()) if valid_timeline else 0
+                    qq_track = self._qq_track(props.title,props.artist or '') if player_kind(source)=='qqmusic' else None
+                    if qq_track:
+                        result=align_snapshot(result,qq_track)
                     bridge = self._bridge(source)
                     if bridge:
                         direct = bridge.read()
@@ -196,18 +233,9 @@ class MediaMonitor(QThread):
                                 # notification; SMTC owns playback state.
                                 direct.pop("playing", None)
                             if player_kind(source) == "qqmusic" and valid_timeline:
-                                # QQ's SMTC clock has millisecond precision;
-                                # its native adapter adds seek and repeat.
-                                if direct.get('timeline_valid') and direct.get('duration', 0) > 0:
-                                    # Native labels describe the actual playable
-                                    # window. SMTC may still describe the previous
-                                    # preview/full-track state after a transition.
-                                    native_end = direct['duration']
-                                    result['duration'] = duration if abs(native_end - duration) < 1 else native_end
-                                result['position'] = min(result['duration'], verified_system_position(result['position'], direct, playing, result['at']))
-                                for field in ("position", "duration", "at", "timeline_valid"):
-                                    direct.pop(field, None)
-                            result.update(direct)
+                                result = merge_native(result,direct,qq_track)
+                            else:
+                                result.update(direct)
                         result["player"] = player_kind(source)
                         if self.auto_sync:
                             result = self._native_clock.apply(result)
@@ -216,6 +244,21 @@ class MediaMonitor(QThread):
                             action, succeeded = bridge.command_results.pop(0)
                             if not succeeded:
                                 self.notice.emit(player_name(source) + "没有接受这项操作，请确认主窗口可用。")
+                elif selected in native:
+                    result.update(native[selected])
+                    result.update(source=selected, player=player_kind(selected), rate=1.0, auto_sync=self.auto_sync,
+                                  media_session=False)
+                    if player_kind(selected)=='qqmusic':
+                        result=align_snapshot(result,self._qq_track(result.get('title',''),result.get('artist','')))
+                    if self.auto_sync:
+                        result = self._native_clock.apply(result)
+                    bridge = self._bridge(selected)
+                    while bridge.command_results:
+                        action, succeeded = bridge.command_results.pop(0)
+                        if not succeeded:
+                            self.notice.emit(player_name(selected) + "没有接受这项操作，请确认主窗口可用。")
+                if result.get('available'):
+                    self._previous_source = result.get('source')
                 self.snapshot.emit(result)
                 last_error = ""
             except Exception as exc:
@@ -226,4 +269,4 @@ class MediaMonitor(QThread):
                 manager = None
                 self._session = None
                 retry_at = time.monotonic() + 5
-            await asyncio.sleep(.08 if self._session and player_kind(self._session.source_app_user_model_id) else .3)
+            await asyncio.sleep(.08 if (self._session and player_kind(self._session.source_app_user_model_id)) or self._native_source else .3)

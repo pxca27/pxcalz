@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QWidget
 
 from .core import Settings
 from .overlay import Overlay
-from .text_transform import lyric_transform
+from .text_transform import lyric_transform, apply_lyric_spacing, perspective_line_gap
 from .chinese import simplified
 from .lyric_layout import prepare_blocks, cached_flow, scroll_anchor, paint_block, index_at_anchor
 from .frame_clock import FrameClock
@@ -153,6 +153,7 @@ class LyricPreview(QWidget):
         font = QFont(self.settings.font_family)
         font.setPixelSize(max(4, round(self.settings.font_size * self.settings.scale)))
         font.setBold(self.settings.bold)
+        apply_lyric_spacing(font, self.settings)
         metrics = QFontMetrics(font)
         line_height = max(font.pixelSize() * self.settings.line_spacing, metrics.height() * 1.14)
         available = max(1, min(self.settings.lines, int(body_height / line_height)))
@@ -174,7 +175,7 @@ class LyricPreview(QWidget):
             translations = [line.translation for line in self.source.lyrics.lines]
         texts, blocks, _ = prepare_blocks(tuple(zip(lines, translations)), font.toString(), (self.settings.width - 38) / 1.08, self.settings.simplified)
         max_height = max(1, min(body_height, (self.height() - 60) / scale))
-        gap = max(font.pixelSize() * .18, line_height - metrics.height() * 1.08)
+        gap = max(font.pixelSize() * .18, line_height - metrics.height() * 1.08) + perspective_line_gap(font.pixelSize(), self.settings.vertical_perspective)
         centers, sizes = cached_flow(blocks, gap, max_height)
         intro_target = self.source._intro_target if self.use_current and self.source and self.source._intro_active else None
         anchor = scroll_anchor(centers, scroll, intro_target)
@@ -184,6 +185,9 @@ class LyricPreview(QWidget):
             self.settings.perspective, self.settings.angle, self.settings.vertical_perspective)
         local_center = QPointF(self.settings.width / 2, body_top + body_height / 2)
         projected_center = transform.map(local_center)
+        plane_bounds = transform.mapRect(QRectF(0, body_top, self.settings.width, body_height))
+        projected_center.setX(plane_bounds.center().x())
+        scale = min(scale, (self.width() - 32) / max(1, plane_bounds.width()))
         painter.save()
         painter.setClipRect(QRectF(0, 40, self.width(), self.height() - 44), Qt.ClipOperation.IntersectClip)
         painter.translate(self.width() / 2, (self.height() + 40) / 2)

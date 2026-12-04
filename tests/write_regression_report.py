@@ -32,7 +32,7 @@ def main():
     online = json.loads((root / 'build/online-cache-regression.json').read_text('utf-8'))
     text += ['\n## 联网歌词回查缓存', '将本机原生缓存复制到临时目录并改成无关文件名，实际联网取得歌词内容，再检查是否恢复本地原始时间轴。', '| 歌曲 | 结果 |', '| --- | --- |']
     text += [f"| {row['title']} | {'通过，恢复原生缓存时间戳' if row['passed'] else row.get('error','失败')} |" for row in online]
-    text += ['\n## 其他验证', '- 68 项单元测试通过，覆盖片段匹配、同名错误歌手、录音版本歧义、QRC/YRC、翻译、试听时间轴、前奏调度、重复短句的独立演唱时间、并发缓存保存、退出后迟到任务、原生消息排队、最小化坐标、旧歌曲/试听范围拒绝、暂停状态、不重复补发 seek 和刷新率档位 / 旧配置兼容。',
+    text += ['\n## 其他验证', '- 91 项单元测试通过，覆盖片段匹配、同名错误歌手、录音版本歧义、QRC/YRC、翻译、试听时间轴、前奏调度、重复短句的独立演唱时间、并发缓存保存、退出后迟到任务、原生消息排队、最小化坐标、旧歌曲/试听范围拒绝、暂停状态、不重复补发 seek、刷新率档位 / 旧配置兼容，以及进程发现、无 SMTC 连接控制和未选歌曲时的连接状态。',
              '- Qt 设置、双语布局、翻译开关、进度旧快照回闪、长歌词布局检查通过。',
              '- 媒体进程故障恢复、跨线程回收和退出清理检查通过。',
              '- 便携程序验证了原生歌词与控制状态，发布包不包含语音识别模块或模型。',
@@ -74,8 +74,55 @@ def main():
         clarity = json.loads(clarity_path.read_text('utf-8'))
         text += ['\n## 后续：高帧率文字清晰度修复',
                  '用户反馈透视文字比之前毛糙。复核确认初版缓存直接采样产生锯齿；改为双倍物理像素密度并启用平滑采样，保留原字体、字号、颜色和透视。',
-                 '使用华文隶书及中英文混排，在 100%、125%、150%、200% 显示缩放下对照直接矢量绘制。四组像素回归通过；与矢量参考的像素总差异较初版缓存下降约 45%～49%，该指标用于回归比较，不是主观清晰度百分比。',
+                 '使用华文隶书及中英文混排，在 100%、125%、150%、200% 显示缩放下对照直接矢量绘制。四组像素回归通过；以当前透视模型对照矢量参考，像素总差异较初版缓存明显下降，该指标用于回归比较，不是主观清晰度评分。',
                  '修改后重新运行刷新率基准，上表记录为当前清晰度修复后的结果；15 组逐字颜色边界、长句/双语布局、设置和状态栏交互检查继续通过。']
+    native_path = root / 'build/native-connection.json'
+    if native_path.exists():
+        text += ['\n## 后续：后台进程发现与暂停连接',
+                 '本次故障现场：网易云进程与歌曲标题存在，但 Windows 媒体会话列表没有 cloudmusic.exe；其 CEF 无障碍树只有空 Document。重启网易云并使用 --force-renderer-accessibility 后恢复原生控件读取；本机原有桌面/开始菜单快捷方式已追加该参数并保留原参数。',
+                 '新版独立扫描三家进程，并使用原生快照作为无媒体会话时的来源。程序打开但暂停时建立连接，可从悬浮控制栏直接播放；没有歌曲标题时保留已连接与真实按钮能力，等待歌曲加载，不伪造时间。',
+                 '| 播放器 | 暂停后重新启动监听并连接 | 悬浮按钮开始播放 | 歌词来源 | Windows 媒体会话 |',
+                 '| --- | --- | --- | --- | --- |']
+        for filename, name in [('native-connection.json', '网易云音乐'), ('native-connection-kugou.json', '酷狗音乐'), ('native-connection-qqmusic.json', 'QQ 音乐')]:
+            path = root / 'build' / filename
+            if path.exists():
+                row = json.loads(path.read_text('utf-8'))
+                text.append(f"| {name} | {'通过' if row.get('connected_while_paused') else '未通过'} | {'通过' if row.get('overlay_play_accepted') else '未通过'} | {row.get('lyric_source','未取得')} | {'存在' if row.get('media_session') else '缺失，使用原生后备'} |")
+        path = root / 'build/netease-no-smtc-seek.json'
+        if path.exists():
+            rows = json.loads(path.read_text('utf-8'))
+            text.append(f"网易云无媒体会话下，最小化、播放 / 暂停拖动后各持续观察 10 秒：{sum(row['passed'] for row in rows)}/{len(rows)} 组通过，结束恢复成功。最大持续进度误差 {max(row['max_persistent_error'] for row in rows):.3f} 秒，属于控件时间读取误差，不是声学延迟。")
+        text += ['三家原生桌面歌词窗口未提供完整正文与逐字时间，本轮没有新增屏幕 OCR 或桌面歌词文字抓取。上述为当前歌曲专项，没有重新跑完整 30 首。QQ 追加检查曾因试听到结尾自动换歌而超时，后续用处于中段的歌曲重新验证通过；不将超时轮次算作通过。']
+    text += ['\n## 后续：90° 平面翻转、数值输入、右对齐与更新',
+             '左右 / 上下翻转改为真实 ±90°；端点垂直于原平面，不会突然恢复正面。整体倾斜独立旋转完整平面和每个字。取消角度驱动的字体间隔与布局重建，保留双倍物理像素密度文字层。',
+             '14 项数值均验证点击数字输入、回车确认、滑块联动；3 个角度的单独归零和全部归零检查通过。回车不会关闭设置。右对齐验证了原文、译文与换行后的共同右边缘，预览及配置往返通过。',
+             '8 个视角渲染与 7 组投影后按钮点击检查通过；长歌词、双语颜色、固定背景和四组显示缩放清晰度继续通过。',
+             '更新单元测试覆盖正式软件包、仅源码变化、发布说明、草稿/预发布/旧版本、不正确下载链接与分支比较；更新页面分别验证下载按钮禁用/启用。实际联网访问 GitHub 成功，当前仓库没有比此版更新的正式 Release；未在远端发布假版本。']
+    path=root/'build/spatial-ui/drag-results.json'
+    if path.exists():
+        drag=json.loads(path.read_text('utf-8'))
+        text.append(f"连续 {drag['samples']} 次滑块变更加同步预览绘制：平均 {drag['mean_ms']:.2f} 毫秒，P95 {drag['p95_ms']:.2f} 毫秒，歌词换行重建 {drag['layout_rebuilds']} 次、行位置重建 {drag['flow_rebuilds']} 次。该微基准不是整屏送屏帧率。")
+    path=root/'build/quarter-turn-refresh.json'
+    if path.exists():
+        data=json.loads(path.read_text('utf-8'))
+        for row in data['results']:
+            text.append(f"- 当前真实平面投影 {row['label']}：Qt 绘制回调 {row['paint_fps']:.2f}/秒，平均 {row['paint_mean_ms']:.2f} 毫秒；不是合成器送屏统计。")
+    path=root/'build/qq-trial-clock.json'
+    if path.exists():
+        data=json.loads(path.read_text('utf-8'));initial=data['initial']
+        text += ['\n## 后续：QQ 试听片段起点',
+                 f"本机曲目《{initial['title']}》试听 {initial['duration']:.3f} 秒，QQ 明确片段起点 {initial.get('lyric_offset',0):.3f} 秒。按歌曲/歌手/整曲时长及当前可播放长度核对片段起点，仅添加到歌词时钟；进度条继续使用试听范围。",
+                 f"暂停和播放分别拖动后观察 5 秒，{len(data['rows'])} 组通过，最大持续进度目标误差 {max(row['max_progress_error'] for row in data['rows']):.3f} 秒；渲染当前句与对应原始歌词时间戳一致。",
+                 '本轮还修复详情页暂停状态下自动隐藏控制条导致第一次拖动失效：先投递悬停等控制条显示，再执行唯一一次点击，不补发第二次 seek。先前失败保留在本地日志。',
+                 '非零起点、零起点、不同试听窗口、起点不明、同名版本/歌手/时长不匹配、系统与详情页时长冲突、回拖和换片段重置有单元测试覆盖。没有声学逐字对齐测量；未重新跑三家各 10 首。']
+    path=root/'build/qq-trial-minimized-final.json'
+    if path.exists():
+        rows=json.loads(path.read_text('utf-8'))
+        text.append(f"追加 QQ 最小化播放/暂停拖动检查：{sum(row.get('passed',False) and row.get('restore_ok',False) for row in rows)}/{len(rows)} 组通过，各观察 5 秒并恢复原进度/状态。")
+    path=root/'build/frozen-verification.json'
+    if path.exists():
+        frozen=json.loads(path.read_text('utf-8'))
+        text.append(f"最终冻结程序的 {frozen['modules']} 个 app 模块与源码指纹一致，实际程序启动检查退出码 {frozen['smoke_exit']}；QQ 试听取到原生 QRC 与正确片段起点，启动日志无 UI 回调异常、崩溃日志为空。")
     content = '\n\n'.join(text[:5]) + '\n' + '\n'.join(text[5:]) + '\n'
     content = re.sub(r'(?m)^(## .+)\n(?=[|\-])', r'\1\n\n', content)
     (root / '测试记录.md').write_text(content, 'utf-8')

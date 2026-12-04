@@ -213,7 +213,7 @@ class KugouBridge:
                 if rect.width() > 0 and rect.height() > 0:
                     self.buttons[name] = item
         self._refreshed = time.monotonic()
-        return self.slider is not None
+        return bool(self.slider is not None or self.buttons)
 
     def read(self):
         try:
@@ -222,14 +222,12 @@ class KugouBridge:
                 if not self._discover():
                     return None
             caption_before = win32gui.GetWindowText(self.window.handle)
-            value = self.slider.iface_range_value
+            value = self.slider.iface_range_value if self.slider is not None else None
             sampled_at = time.monotonic()
             # KuGou exposes hundredths of a second, not milliseconds.
-            absolute_position = value.CurrentValue / 100
-            window = playback_window(absolute_position, value.CurrentMinimum / 100, value.CurrentMaximum / 100)
+            absolute_position = value.CurrentValue / 100 if value is not None else 0
+            window = playback_window(absolute_position, value.CurrentMinimum / 100, value.CurrentMaximum / 100) if value is not None else playback_window(0, 0, 0)
             position, duration = window["position"], window["duration"]
-            if duration <= 0:
-                return None
             # Button names reflect the available operation: 播放 means paused.
             names = {item.window_text() for name, item in self.buttons.items() if name in ("暂停", "播放", "列表循环", "单曲循环", "顺序播放", "随机播放", "单曲播放")}
             playing = "暂停" in names
@@ -237,7 +235,10 @@ class KugouBridge:
                 playing = None
             repeat = next((name for name in names if name in ("列表循环", "单曲循环", "顺序播放", "随机播放", "单曲播放")), "")
             result = dict(position=position, duration=duration, at=sampled_at,
-                          timeline_valid=True, timeline_source="酷狗实时进度", can_seek=not value.CurrentIsReadOnly,
+                          connected=True, timeline_valid=duration > 0, timeline_source="酷狗实时进度", can_seek=bool(duration > 0 and value is not None and not value.CurrentIsReadOnly),
+                          can_toggle='播放' in names or '暂停' in names,
+                          can_next='下一首' in self.buttons or '下一曲' in self.buttons,
+                          can_previous='上一首' in self.buttons or '上一曲' in self.buttons,
                           can_repeat=bool(repeat), repeat={"单曲循环": 1, "列表循环": 2, "随机播放": 3}.get(repeat, 0),
                           repeat_label=repeat)
             result["lyric_offset"] = window["lyric_offset"]
@@ -250,6 +251,7 @@ class KugouBridge:
             caption = re.sub(r"\s*-\s*酷狗音乐\s*$", "", caption_after).strip()
             if " - " in caption:
                 result["artist"], result["title"] = caption.split(" - ", 1)
+            result['available'] = bool(result.get('title'))
             previous = self._last_snapshot or {}
             # KuGou rounds its accessibility clock. Re-reading the same tick
             # must not reset interpolation and pull the karaoke fill backward.
@@ -275,6 +277,8 @@ class KugouBridge:
         if not self._discover():
             return False
         if action == "seek":
+            if self.slider is None:
+                return False
             interface = self.slider.iface_range_value
             if interface.CurrentIsReadOnly:
                 return False

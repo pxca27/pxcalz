@@ -107,6 +107,7 @@ class NativeProtocolTests(unittest.TestCase):
     def test_all_four_edges_can_recede(self):
         left = lyric_transform(500, 100, 400, -25, 0)
         self.assertGreater(left.map(QPointF(0, 100)).x(), 0)
+        self.assertGreater(left.map(QPointF(0, 100)).y(),100)
         self.assertAlmostEqual(left.map(QPointF(500, 100)).x(), 500)
         self.assertAlmostEqual(left.map(QPointF(500, 100)).y(), 100)
         bottom = lyric_transform(500, 100, 400, 0, 0, 25)
@@ -115,6 +116,7 @@ class NativeProtocolTests(unittest.TestCase):
         self.assertAlmostEqual(bottom.map(QPointF(0, 100)).y(), 100)
         top = lyric_transform(500, 100, 400, 0, 0, -25)
         self.assertGreater(top.map(QPointF(0, 100)).y(), 100)
+        self.assertGreater(top.map(QPointF(0, 100)).x(),0)
         self.assertAlmostEqual(top.map(QPointF(500, 500)).y(), 500)
         identity = lyric_transform(500, 100, 400, 0, 0, 0)
         self.assertTrue(identity.isIdentity())

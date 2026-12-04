@@ -9,10 +9,32 @@ import zlib
 
 from app.kugou import KRC_KEY
 from app.lyrics import LyricProvider, parse_yrc
-from app.players import netease_track, player_kind, player_name, qq_recording_duration
+from app.players import netease_track, player_kind, player_name, qq_recording_duration, choose_media_source, running_player_sources
+from types import SimpleNamespace
 
 
 class PlayerTests(unittest.TestCase):
+    def test_native_playing_client_is_selected_without_a_windows_session(self):
+        sessions = {'kugou': False, 'Tencent.QQMusic': False}
+        native = {'cloudmusic.exe': dict(available=True, title='Letting Go', playing=True)}
+        self.assertEqual(choose_media_source(sessions, native, current='kugou'), 'cloudmusic.exe')
+        self.assertEqual(choose_media_source(sessions, native, preferred='cloudmusic.exe'), 'cloudmusic.exe')
+        self.assertEqual(choose_media_source(sessions, native, preferred='Tencent.QQMusic'), 'Tencent.QQMusic')
+        self.assertIsNone(choose_media_source(sessions, native, preferred='missing'))
+
+    def test_windows_state_overrides_a_stale_native_play_button(self):
+        sessions = {'cloudmusic.exe': False, 'Tencent.QQMusic': True}
+        native = {'cloudmusic.exe': dict(playing=True)}
+        self.assertEqual(choose_media_source(sessions, native, current='cloudmusic.exe'), 'Tencent.QQMusic')
+        self.assertEqual(choose_media_source(sessions, native, preferred='cloudmusic.exe'), 'cloudmusic.exe')
+        self.assertEqual(choose_media_source({'kugou': False}, native, previous='cloudmusic.exe'), 'cloudmusic.exe')
+
+    def test_running_player_sources_deduplicates_renderer_processes(self):
+        processes = [SimpleNamespace(info={'name': name}) for name in
+                     ('CloudMusic.exe', 'cloudmusic.exe', 'QQMusic.exe', 'unrelated.exe', None)]
+        with patch('psutil.process_iter', return_value=processes):
+            self.assertEqual(running_player_sources(), ['Tencent.QQMusic', 'cloudmusic.exe'])
+
     def test_player_identities(self):
         for source, kind in (("Tencent.QQMusic", "qqmusic"), ("cloudmusic.exe", "netease"), ("KuGou.exe", "kugou")):
             self.assertEqual(player_kind(source), kind)

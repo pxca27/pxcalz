@@ -24,6 +24,9 @@ foreach ($fontName in @('NotoSansSC','NotoSerifSC','LXGWWenKai','ZCOOLKuaiLe')) 
 # from ssl.py's directory. Preserve it when freezing that interpreter.
 $sslPolicy = & $python -c "import ssl; from pathlib import Path; print(Path(ssl.__file__).with_name('codex-rejected-cas.pem'))"
 $sslDataArgs = @()
+# Stamp release/source identity into the executable, including manual builds.
+& $python -c "from pathlib import Path; import os,subprocess,re; p=Path('app/build_info.py'); s=p.read_text('utf-8'); revision=os.environ.get('GITHUB_SHA',''); tag=os.environ.get('GITHUB_REF_NAME',''); revision=revision or (subprocess.run(['git','rev-parse','HEAD'],capture_output=True,text=True).stdout.strip() if Path('.git').exists() else ''); s=re.sub(r'SOURCE_REVISION = .*', 'SOURCE_REVISION = '+repr(revision),s) if revision else s; s=re.sub(r'VERSION = .*','VERSION = '+repr(tag.removeprefix('v')),s) if re.fullmatch(r'v?\d+\.\d+\.\d+',tag) else s; p.write_text(s,'utf-8')"
+if ($LASTEXITCODE -ne 0) { throw 'Build identity failed.' }
 if (Test-Path -LiteralPath $sslPolicy) {
     $sslDataArgs = @('--add-data', "$sslPolicy;.")
 }

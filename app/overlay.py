@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QSlider, QStyle, QStyl
 
 from .core import Lyrics, Settings, format_time
 from .native import click_through, raise_overlay
-from .text_transform import lyric_transform
+from .text_transform import lyric_transform, apply_lyric_spacing, perspective_line_gap
 from .chinese import simplified
 from .lyric_layout import prepare_blocks, cached_flow, scroll_anchor, paint_block, index_at_anchor
 from .timeline import prelude_scroll
@@ -608,6 +608,7 @@ class Overlay(QWidget):
         actual_size = max(4, round(self.settings.font_size * self.settings.scale))
         font.setPixelSize(actual_size)
         font.setBold(self.settings.bold)
+        apply_lyric_spacing(font, self.settings)
         metrics = QFontMetrics(font)
         line_height = max(actual_size * self.settings.line_spacing, metrics.height() * 1.14)
         body_height = self.height() - self.HEADER - 26
@@ -617,7 +618,7 @@ class Overlay(QWidget):
         plain = [line.strip() for line in self.lyrics.plain.splitlines() if line.strip()]
         half = (available - 1) // 2
         row_height = QFontMetricsF(font).height() * 1.08
-        gap = max(actual_size * .18, line_height - metrics.height() * 1.08)
+        gap = max(actual_size * .18, line_height - metrics.height() * 1.08) + perspective_line_gap(actual_size, self.settings.vertical_perspective)
         flow_step = row_height * 1.08 + gap
         first_top = center_y - half * flow_step - row_height / 2
         content = tuple((line.text, line.translation if self.settings.translation else '') for line in lines) if lines else tuple((text, '') for text in plain)
@@ -692,7 +693,9 @@ class Overlay(QWidget):
             idle_font.setPixelSize(min(23, self.settings.font_size))
             idle_metrics = QFontMetrics(idle_font)
             title = idle_metrics.elidedText(title, Qt.TextElideMode.ElideRight, self.width() - 38)
-            x = 18 if self.settings.alignment == "left" else (self.width() - idle_metrics.horizontalAdvance(title)) / 2
+            title_width = idle_metrics.horizontalAdvance(title)
+            x = (self.width()-18-title_width if self.settings.alignment=='right' else
+                 (self.width()-title_width)/2 if self.settings.alignment=='center' else 18)
             self._draw_text(painter, title, x, center_y, idle_font, self.settings.normal_color, .65)
         painter.restore()
         if self.hovered and not self.settings.locked:

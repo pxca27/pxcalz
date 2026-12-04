@@ -11,6 +11,7 @@ from app.core import LyricLine, Lyrics, Settings
 from app.lyric_layout import block_flow, paint_block, scroll_anchor, wrap_lyric, index_at_anchor
 from app.overlay import Overlay
 from app.preview_widget import LyricPreview
+from app.text_transform import apply_lyric_spacing
 
 
 def main():
@@ -56,6 +57,22 @@ def main():
     assert calls[1][1] == 1.5
     assert "".join(value for value, _ in calls) == text
 
+    # Original and translated wrapped rows share the right margin even while
+    # the active sentence is enlarged; highlighting remains left-to-right.
+    aligned=[]
+    class RightRecorder:
+        settings=Settings(alignment='right')
+        def _draw_text(self,painter,text,x,baseline,font,color,alpha,highlight):
+            origin=painter.worldTransform().map(QPointF(0,0)).x()
+            from PySide6.QtGui import QFontMetricsF
+            end=origin+QFontMetricsF(font).horizontalAdvance(text)*1.08
+            aligned.append((end,highlight))
+    dual=wrap_lyric(text,font,320,'Every journey has an echo through the night')
+    painter=QPainter(image)
+    paint_block(RightRecorder(),painter,dual,font,400,250,1.08,'#FFFFFF',1,5)
+    painter.end()
+    assert all(abs(end-382)<.01 for end,_ in aligned),aligned
+
     overlay = Overlay(Settings(width=552, height=850, font_size=22, scale=1.52,
                                line_spacing=2.2, perspective=-30, lines=9))
     overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -78,6 +95,7 @@ def main():
         shot = overlay.grab()
     actual_font = QFont(overlay.settings.font_family)
     actual_font.setPixelSize(round(overlay.settings.font_size * overlay.settings.scale))
+    apply_lyric_spacing(actual_font,overlay.settings)
     expected = wrap_lyric(text, actual_font, (overlay.width() - 38) / 1.08)
     assert all(row.text in seen for row in expected.rows), "Every part of the active sentence must be painted"
     assert not any("…" in value for value in seen)

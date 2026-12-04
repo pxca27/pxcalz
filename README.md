@@ -14,7 +14,7 @@
 | --- | --- |
 | 操作系统 | Windows 10 / 11，64 位；本次本机验证环境为 Windows 11 x64 |
 | 音乐播放器 | Windows 桌面版酷狗音乐、QQ 音乐或网易云音乐，版本见上方 |
-| 播放状态 | 播放器正在运行，已打开并播放歌曲，且能向 Windows 提供歌曲信息 |
+| 播放状态 | 播放器已运行即可连接；已选择歌曲可保持暂停，用悬浮控制栏开始播放。信息可来自 Windows 媒体会话或受支持的原生控件 |
 | 歌词 | 酷狗优先本地 KRC；网易云按当前歌曲 ID 获取 YRC / LRC；QQ 优先读取客户端本地 QRC，缺少缓存时再匹配在线歌词 |
 | 网络 | 获取在线歌词、首次安装开发依赖和下载字体时需要；本地已缓存歌词可离线读取 |
 | 便携版 | 完整解压后运行，无需安装 Python、Qt 或字体 |
@@ -26,11 +26,13 @@
 
 1. 下载项目发布的 **FloatingLyrics-Windows-x64.zip**，完整解压到可写文件夹。
 2. 保留 `浮光歌词.exe` 旁的 `_internal` 文件夹和 `portable.flag`，双击 exe 启动。
-3. 打开上述任一桌面播放器并播放歌曲。默认自动跟随正在播放的受支持播放器，也可在设置中指定来源；多家同时播放时优先跟随 Windows 当前媒体会话。
+3. 打开上述任一桌面播放器，软件会扫描后台进程并连接；已有歌曲即使暂停，也可用悬浮控制栏开始播放。默认跟随正在播放的受支持播放器，也可在设置中指定来源；多家同时播放时优先跟随 Windows 当前媒体会话。
 4. 鼠标移入歌词区域显示歌名和控制栏；点设置按钮或双击系统托盘图标打开设置。
 5. 默认 **Ctrl + Alt + L** 显示 / 隐藏歌词，可在设置修改；快捷键被占用时会尝试备用组合，并提示实际使用的快捷键。
 
 GitHub 的 **Code → Download ZIP** 下载的是源码，不包含可直接运行的 exe。普通用户请下载便携版；源码用户按下方开发步骤运行。
+
+播放器打开但暂停时也会连接，无需先到播放器手动播放一次；可直接点击悬浮控制栏“播放”。软件独立扫描酷狗、QQ、网易云的后台进程，Windows 媒体会话缺失时尝试原生控件读取与控制。三家同时打开可在设置指定来源。尚未选择歌曲时仍显示连接状态，不伪造歌词与进度；播放器自身未开放的操作保持不可用。
 
 ## 让 AI 帮你部署、排查和适配
 
@@ -72,8 +74,9 @@ Windows x64 便携版；没有可用发布附件时按文档用 Python 3.12 x64 
 - 状态栏按钮支持悬停提示、高亮、按压反馈；不可用操作显示为灰色。
 - 字体、加粗、字号、缩放、行距、独立显示高度、左右 / 上下透视、平面旋转、简体转换。
 - 设置页背景铺满且固定，歌词实时预览；单击配置即时预览，确认后应用。
-- 数值参数均使用滑块与减号 / 加号按钮，显示当前结果；同步时间每次调整 0.1 秒。支持四种背景、命名配置、导入 / 导出及全局快捷键。
+- 数值参数均支持滑块、减号 / 加号微调，以及点击数值直接输入；同步时间每次调整 0.1 秒。支持四种背景、命名配置、导入 / 导出及全局快捷键。
 - “画面刷新率”默认自动跟随窗口所在屏幕，换屏或刷新率变化时更新；也可选择 30 / 60 / 90 / 120 / 144 / 165 / 180 / 240 帧档位。歌词、悬停控制栏动画和设置预览沿用相同规则，隐藏窗口暂停绘制。帧率是绘制目标，实际显示受屏幕、Windows 合成和负载影响。
+- 空间视角支持墙面、地板、天花板的真实平面投影，左右 / 上下各为 -90°～90°；端点与原平面垂直，从正面看仅剩侧边。角度拖动复用文字缓存，不随角度重新换行。独立“整体倾斜”会让每个字与整块歌词一起旋转，支持 0.1° 微调；“文字字距”可手调 0～12 px。视角、字距和整体倾斜均实时预览并保存到配置，切换空间视角保留已选倾斜角度；三项角度各有归零键，也可全部归零。歌词支持左对齐、居中、右对齐。
 - 锁定与鼠标穿透；可选 RTSS 歌词文本输出。
 - 音频及各播放器原生接口放在独立子进程中，故障时自动恢复；主程序退出后子进程自动结束。
 
@@ -141,10 +144,12 @@ GitHub Actions：进入 **Actions → Build Windows portable → Run workflow** 
 .\.venv\Scripts\python.exe -m tests.check_translation_ui
 .\.venv\Scripts\python.exe -m tests.check_karaoke_paint
 .\.venv\Scripts\python.exe -m tests.check_text_clarity
+.\.venv\Scripts\python.exe -m tests.check_spatial_ui
 .\.venv\Scripts\python.exe -m tests.check_refresh
 .\.venv\Scripts\python.exe -m tests.check_media_stability
 .\.venv\Scripts\python.exe -m tests.check_seek_persistence --window-mode minimized
 .\.venv\Scripts\python.exe -m tests.check_seek_persistence --window-mode normal
+.\.venv\Scripts\python.exe -m tests.check_native_connection --source netease
 ```
 
 UI 测试需要已下载的字体。`check_media_stability` 需要 Windows 媒体环境，验证跨线程内存回收、子进程故障恢复及退出清理。
@@ -152,6 +157,8 @@ UI 测试需要已下载的字体。`check_media_stability` 需要 Windows 媒�
 `check_refresh` 测量实际 Qt 绘制回调，检查自动 / 手动切换、刷新率变更、旧配置和隐藏恢复。可用 `--settings <settings.json>` 读取现有外观参与基准，不会写回配置；结果在 `build/refresh-regression.json`。它不测量 Windows 合成器实际送屏帧数，也不代表歌声同步精度。
 
 `check_seek_persistence` 需要实际运行播放器，逐家检查播放 / 暂停拖动后连续 10 秒是否保持目标进度；`--source qqmusic` / `kugou` / `netease` 可只测一家。它会临时改变播放状态、进度和播放器窗口状态，并尝试恢复；失败会记录，用户手动操作播放器时不宜同时运行。
+
+`check_native_connection --source netease` / `qqmusic` / `kugou` 验证暂停后重新连接、通过悬浮按钮开始播放、真实进度推进及歌词获取，并尝试恢复原播放状态。网易云未注册 SMTC 时也验证原生控制后备路径。
 
 网易云正在播放时，`python -m tests.check_native_clock` 验证连续进度无回退或一秒跳字；可加 `--play-for-test` 暂时播放后恢复原状态。
 
@@ -177,3 +184,11 @@ package_release.py   生成源码包及便携包
 ```
 
 源码采用 MIT 许可；QRC 算法适配的来源及完整许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。字体遵循各自附带的 OFL 许可，歌词版权归对应权利人。未核实分发授权的字体不包含在公共源码包或自动构建中。
+
+## 原创者与软件更新
+
+原创者：**离之忧** · 抖音号：**1106324393**。软件“关于与更新”页显示署名、版本和更新内容，托盘也可检查更新。
+
+启动后及运行期间每 6 小时后台检查本仓库；可关闭自动检查并手动检查。只有源码提交更新时，通知“代码已更新，安装包尚未发布”；发布正式 GitHub Release 并附带 `FloatingLyrics-Windows-x64.zip` 后，才提供 Windows 程序下载按钮。普通用户无需下载源码或重新部署，解压后退出旧程序，替换程序文件，保留“用户配置”。自动检查通过定时查询实现，软件关闭时不会接收通知。
+
+发布者操作见 [版本发布与更新](docs/版本发布与更新.md)。
